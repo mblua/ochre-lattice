@@ -4,7 +4,7 @@
  * from the on-chain team (createGrants, claim, readFeeSettings, computeFee,
  * listGrantsByReceipt) once it lands.
  */
-import type { FeeBreakdown, FeeSettings } from "../lib/fee";
+import type { FeeSettings } from "../lib/fee";
 import type { GrantAsset } from "../lib/vesting";
 import type { ConnectedWallet } from "../wallet/cip30";
 
@@ -36,7 +36,8 @@ export interface Grant {
   /** Current vesting UTxO (moves after each partial claim). */
   utxo: { txHash: string; outputIndex: number };
   beneficiaryKeyHash: string;
-  beneficiaryAddress: string;
+  /** Known only when this app created the grant (mock); on chain only the key hash is stored. */
+  beneficiaryAddress?: string;
   lockerKeyHash: string;
   /** Scheduled assets, WITHOUT the receipt NFT (which is also in the bundle). */
   assets: GrantAsset[];
@@ -48,12 +49,15 @@ export interface Grant {
 export interface CreateGrantsResult {
   txHash: string;
   receiptUnits: string[];
-  fee: FeeBreakdown;
+  /** Protocol fee paid to the treasury, in lovelace. */
+  feeLovelace: bigint;
 }
 
 export interface OchreApi {
   readonly mode: "mock" | "live";
   readFeeSettings(): Promise<FeeSettings>;
+  /** Earliest recovery time the chain accepts for a grant ending at `endMs`, created now. */
+  minRecoveryTime(endMs: number, nowMs: number): number;
   /** One tx: a vesting output per grant + protocol fee + one receipt NFT per grant. */
   createGrants(wallet: ConnectedWallet, grants: GrantInput[]): Promise<CreateGrantsResult>;
   // Security rule: list ONLY receipt-backed grants (matching an Ochre

@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { createApi, type OchreApi } from "./api";
 import type { AppConfig } from "./config";
 import { connectWallet, demoWallet, type ConnectedWallet } from "./wallet/cip30";
@@ -16,7 +16,18 @@ interface AppState {
 const Ctx = createContext<AppState | null>(null);
 
 export function AppProvider({ config, children }: { config: AppConfig; children: ReactNode }) {
-  const api = useMemo(() => createApi(config), [config]);
+  const [api, setApi] = useState<OchreApi | null>(null);
+  const [apiError, setApiError] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    createApi(config).then(
+      (a) => live && setApi(a),
+      (e) => live && setApiError(e instanceof Error ? e.message : String(e)),
+    );
+    return () => {
+      live = false;
+    };
+  }, [config]);
   const [wallet, setWallet] = useState<ConnectedWallet | null>(null);
   const [connecting, setConnecting] = useState(false);
   const [walletError, setWalletError] = useState<string | null>(null);
@@ -27,7 +38,7 @@ export function AppProvider({ config, children }: { config: AppConfig; children:
       setWalletError(null);
       try {
         if (id === "demo") {
-          if (api.mode !== "mock") throw new Error("The demo wallet only works in mock mode");
+          if (api?.mode !== "mock") throw new Error("The demo wallet only works in mock mode");
           setWallet(demoWallet());
         } else {
           setWallet(await connectWallet(id));
@@ -39,7 +50,7 @@ export function AppProvider({ config, children }: { config: AppConfig; children:
         setConnecting(false);
       }
     },
-    [api.mode],
+    [api?.mode],
   );
 
   const disconnect = useCallback(() => {
@@ -48,9 +59,19 @@ export function AppProvider({ config, children }: { config: AppConfig; children:
   }, []);
 
   const value = useMemo(
-    () => ({ config, api, wallet, connecting, walletError, connect, disconnect }),
+    () => (api ? { config, api, wallet, connecting, walletError, connect, disconnect } : null),
     [config, api, wallet, connecting, walletError, connect, disconnect],
   );
+  if (apiError) {
+    return (
+      <main className="fatal" role="alert">
+        <h1>Ochre Grants cannot connect to {config.network}</h1>
+        <p>{apiError}</p>
+        <p>Check frontend/.env.local against frontend/.env.example.</p>
+      </main>
+    );
+  }
+  if (!value) return <p className="fatal muted" role="status">Loading…</p>;
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }
 

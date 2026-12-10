@@ -12,7 +12,11 @@ export default defineConfig({
     wasm(),
     nodePolyfills({ include: ["buffer", "crypto", "stream", "util"], globals: { Buffer: true } }),
   ],
-  server: { port: 5173 },
+  // The off-chain client is a linked package (file:../off-chain) with its own
+  // node_modules: dedupe so the bundle has one copy of Mesh.
+  resolve: { dedupe: ["@meshsdk/core", "@meshsdk/core-cst", "@contracts-library/meshjs"] },
+  // Dev server may read ../deployments/*.json and the linked ../off-chain.
+  server: { port: 5173, fs: { allow: [".."] } },
   build: { target: "es2022", chunkSizeWarningLimit: 6000 },
   test: {
     environment: "node",

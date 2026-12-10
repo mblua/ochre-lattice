@@ -18,6 +18,7 @@
     "@contracts-library/meshjs": "0.2.0",
     "@meshsdk/core": "2.0.1",
     "@meshsdk/core-cst": "2.0.1",
+    "ochre-lattice-off-chain": "file:../off-chain",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },

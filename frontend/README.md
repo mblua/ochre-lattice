@@ -15,7 +15,7 @@ just -f frontend/Justfile dev                  # http://localhost:5173
 
 With no `.env.local`, the app starts in **mock mode** (demo data, nothing sent on chain, a "demo wallet" button).
 
-Set `VITE_API_MODE=live` for real preprod transactions. Use a CIP-30 wallet (Eternl, Lace, …) switched to **preprod**. The app refuses mainnet.
+Set `VITE_API_MODE=live` for real preprod transactions. Use a CIP-30 wallet (Eternl, Lace, …) switched to **preprod**. The app refuses mainnet. Live mode reads the deployed script ids from `deployments/preprod.json` and uses the off-chain client (`off-chain/`, linked as `ochre-lattice-off-chain`); `just -f frontend/Justfile build` builds `off-chain/` first if needed.
 
 ### Environment (`frontend/.env.local`, gitignored)
 
@@ -40,4 +40,4 @@ just -f frontend/Justfile clean
 
 ## Third-party code
 
-No templates were copied. Dependencies: [MeshJS](https://meshjs.dev) (`@meshsdk/core`, `@meshsdk/core-cst`, Apache-2.0), [Contracts Library MeshJS package](https://github.com/input-output-hk/contracts-library) (`@contracts-library/meshjs`, used for `vestedQuantity`), React, Vite, Vitest, `vite-plugin-node-polyfills`, `vite-plugin-wasm`.
+No templates were copied. The live API wraps our own off-chain client (`off-chain/`). Dependencies: [MeshJS](https://meshjs.dev) (`@meshsdk/core`, `@meshsdk/core-cst`, Apache-2.0), [Contracts Library MeshJS package](https://github.com/input-output-hk/contracts-library) (`@contracts-library/meshjs`, used for `vestedQuantity`), React, Vite, Vitest, `vite-plugin-node-polyfills`, `vite-plugin-wasm`.

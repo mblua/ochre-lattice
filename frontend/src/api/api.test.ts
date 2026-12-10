@@ -58,7 +58,7 @@ describe("mock api", () => {
     const employer = demoWallet();
     const res = await api.createGrants(employer, [grant(), grant({ adaLovelace: 50_000_000n })]);
     expect(res.receiptUnits).toHaveLength(2);
-    expect(res.fee.total).toBe(10_000_000n + 300_000n);
+    expect(res.feeLovelace).toBe(10_000_000n + 300_000n);
 
     expect(await api.listGrantsByReceipt(employer)).toHaveLength(2);
 

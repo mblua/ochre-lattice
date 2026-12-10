@@ -7,7 +7,10 @@
 # with no .env.local the app starts in mock mode (demo data, nothing on chain).
 
 # Install dependencies only when needed (node_modules missing or package.json newer).
+# The live API uses the off-chain client (file:../off-chain), so build it first
+# when its dist/ is missing.
 _install:
+    @if [ ! -d ../off-chain/dist ]; then just -f ../off-chain/Justfile build; fi
     @if [ ! -d node_modules ] || [ package.json -nt node_modules ]; then npm install --no-fund --no-audit --loglevel=error; fi
 
 # Type-check and build the static site into dist/.

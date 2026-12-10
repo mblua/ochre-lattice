@@ -5,6 +5,12 @@
  *
  * One flat fee per vesting output; the percentage floor applies to the tx total.
  */
+/**
+ * Lovelace floor of a grant output (off-chain GRANT_MIN_LOVELACE): scheduled ADA
+ * below it is topped up; a token-only grant holds about this much too.
+ */
+export const GRANT_MIN_LOVELACE = 3_000_000n;
+
 export interface FeeConfig {
   /** Percentage fee in basis points (20 = 0.2%). */
   feeBps: number;
