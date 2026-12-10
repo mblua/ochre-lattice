@@ -18,13 +18,15 @@ import type { ConnectedWallet } from "../wallet/cip30";
 import type { Grant, GrantInput, OchreApi } from "./types";
 import { CONFIRM_TIMEOUT_MS, MAX_GRANTS_PER_TX, TxNotConfirmedError } from "./types";
 import { grantProblems } from "./validate";
+import { koiosMintTxOf } from "./koios";
 
 export function createProvider(cfg: AppConfig): BlockfrostProvider | KoiosProvider {
   if (cfg.provider === "blockfrost") {
     if (!cfg.blockfrostProjectId) throw new Error("Set VITE_BLOCKFROST_PROJECT_ID in frontend/.env.local");
     return new BlockfrostProvider(cfg.blockfrostProjectId);
   }
-  return new KoiosProvider("preprod", cfg.koiosToken);
+  // Mesh sends "Authorization: Bearer <token>" for any string, even "": pass no token when empty.
+  return cfg.koiosToken ? new KoiosProvider("preprod", cfg.koiosToken) : new KoiosProvider("preprod", undefined as unknown as string);
 }
 
 // deployments/<network>.json is written by the on-chain deploy. Globbed so the
@@ -191,6 +193,12 @@ export function createLiveApiFromClient(client: ClientLike): OchreApi {
 }
 
 export function createLiveApi(cfg: AppConfig): OchreApi {
-  const client = new OchreClient({ provider: createProvider(cfg), network: cfg.network, deployment: findDeployment(cfg.network) });
+  const client = new OchreClient({
+    provider: createProvider(cfg),
+    network: cfg.network,
+    deployment: findDeployment(cfg.network),
+    // Receipt provenance (audit M-3/L-7): the default lookup is Blockfrost-style; Koios needs its own.
+    mintTxOf: cfg.provider === "koios" ? koiosMintTxOf({ token: cfg.koiosToken || undefined }) : undefined,
+  });
   return createLiveApiFromClient(client);
 }
