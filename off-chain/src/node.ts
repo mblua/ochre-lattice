@@ -1,4 +1,6 @@
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { config as loadDotenv } from "dotenv";
 import {
@@ -9,12 +11,12 @@ import {
   YaciProvider,
 } from "@meshsdk/core";
 
-import { GiftCardContract } from "./contract.js";
+import { OchreClient, type OchreDeployment } from "./contract.js";
 
 // Node-only helpers: reading configuration from the environment and wiring up a
 // provider + wallet. Importing this in a browser bundle would pull in `node:fs`
 // (via dotenv); frontends import the package root ("." → ./contract), which
-// already carries the bundled blueprint, and build their own BrowserWallet.
+// already carries the bundled blueprint, and pass their CIP-30 wallet.
 
 const NETWORK_IDS = { preview: 0, preprod: 0, mainnet: 1 } as const;
 export type Network = keyof typeof NETWORK_IDS;
@@ -38,15 +40,20 @@ export type ProviderConfig =
   | { kind: "yaci"; url: string; adminUrl?: string }
   | { kind: "blockfrost"; url: string };
 
-export type GiftCardEnv = {
+export type OchreEnv = {
   network: Network;
   networkId: 0 | 1;
   provider: ProviderConfig;
+  /** Deployer / demo employer (pays, creates grants). */
   mnemonic: string[];
+  /** Settings admin (propose/apply only). Optional. */
+  adminMnemonic?: string[];
+  /** Demo beneficiary. Optional. */
+  beneficiaryMnemonic?: string[];
 };
 
 export type EnvResult =
-  | { ok: true; env: GiftCardEnv }
+  | { ok: true; env: OchreEnv }
   | { ok: false; missing: string[] };
 
 /**
@@ -100,9 +107,13 @@ export function loadEnv(
       networkId: NETWORK_IDS[network],
       provider,
       mnemonic: mnemonicRaw.trim().split(/\s+/),
+      adminMnemonic: words(process.env.ADMIN_MNEMONIC),
+      beneficiaryMnemonic: words(process.env.BENEFICIARY_MNEMONIC),
     },
   };
 }
+
+const words = (raw?: string) => (raw && raw.trim() ? raw.trim().split(/\s+/) : undefined);
 
 /** Construct the chain provider described by the resolved environment. */
 export function createProvider(config: ProviderConfig): ChainProvider {
@@ -124,7 +135,7 @@ export function createProvider(config: ProviderConfig): ChainProvider {
  * the latest block's time and slot.
  */
 export async function resolveNetwork(
-  env: GiftCardEnv,
+  env: OchreEnv,
   provider: ChainProvider,
 ): Promise<NetworkInput> {
   if (env.provider.kind !== "yaci") return env.network;
@@ -155,42 +166,51 @@ export async function resolveNetwork(
   });
 }
 
-/**
- * Wire up a provider (Yaci devnet or Demeter, per the environment), a
- * mnemonic-backed MeshWallet, and a GiftCardContract. The contract uses the
- * blueprint bundled at build time. The wallet is initialized and ready to use.
- * Backend convenience; a frontend passes its CIP-30 wallet API and constructs
- * GiftCardContract directly.
- */
-export async function createGiftCardContractFromEnv(options: {
-  env: GiftCardEnv;
-}): Promise<{
-  contract: GiftCardContract;
-  wallet: MeshWallet;
-  provider: ChainProvider;
-}> {
-  const { env } = options;
-  // The wallet and the contract share this one provider object on purpose:
-  // MeshWallet reads its UTxOs through the provider's shared cache (kept for
-  // 10 s), and each transaction's submit() clears that cache, so the next
-  // build sees the UTxOs the last one spent as gone.
-  const provider = createProvider(env.provider);
+/** A mnemonic-backed wallet on `provider` (share the provider: see below). */
+export async function walletFromMnemonic(
+  words: string[] | string,
+  provider: ChainProvider,
+  networkId: 0 | 1,
+): Promise<MeshWallet> {
+  // The wallet and the client share one provider object on purpose: MeshWallet
+  // reads its UTxOs through the provider's shared cache (kept for 10 s), and
+  // each submit() clears that cache, so the next build sees spent UTxOs gone.
   const wallet = new MeshWallet({
-    networkId: env.networkId,
+    networkId,
     fetcher: provider,
     submitter: provider,
-    key: { type: "mnemonic", words: env.mnemonic },
+    key: { type: "mnemonic", words: Array.isArray(words) ? words : words.trim().split(/\s+/) },
   });
   await wallet.init();
-
-  const contract = new GiftCardContract({
-    provider,
-    network: await resolveNetwork(env, provider),
-    wallet,
-  });
-
-  return { contract, wallet, provider };
+  return wallet;
 }
+
+/** Path of the deployment record for a network (repo-root `deployments/`). */
+export function deploymentPath(network: string): string {
+  return resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "deployments", `${network}.json`);
+}
+
+/** Read a deployment record, or null if there is none. */
+export function loadDeployment(network: string): OchreDeployment | null {
+  const path = deploymentPath(network);
+  return existsSync(path) ? (JSON.parse(readFileSync(path, "utf-8")) as OchreDeployment) : null;
+}
+
+/** Write a deployment record (pretty JSON). */
+export function saveDeployment(deployment: OchreDeployment): string {
+  const path = deploymentPath(deployment.network);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, JSON.stringify(deployment, null, 2) + "\n");
+  return path;
+}
+
+/** Provider + network + client for a deployment, from the environment. */
+export async function createOchreClientFromEnv(env: OchreEnv, deployment: OchreDeployment) {
+  const provider = createProvider(env.provider);
+  const network = await resolveNetwork(env, provider);
+  return { provider, network, client: new OchreClient({ provider, network, deployment, txTtlMs: env.provider.kind === "yaci" ? 60_000 : undefined }) };
+}
+
 /**
  * On a local Yaci devnet, fund an address from the built-in faucet so a fresh
  * wallet has something to spend. No-op on Demeter (use a pre-funded wallet

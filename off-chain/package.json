@@ -1,7 +1,7 @@
 {
   "name": "ochre-lattice-off-chain",
   "version": "0.0.0",
-  "description": "Off-chain GiftCard bindings for ochre-lattice — importable as a library",
+  "description": "Ochre Grants off-chain client (grant vesting + fee receipts on contracts-library) — importable as a library",
   "type": "module",
   "main": "./dist/index.js",
   "module": "./dist/index.js",
@@ -31,7 +31,9 @@
     "test": "vitest run --passWithNoTests"
   },
   "dependencies": {
+    "@contracts-library/meshjs": "0.2.0",
     "@meshsdk/core": "2.0.1",
+    "@meshsdk/core-cst": "2.0.1",
     "dotenv": "^16.4.0"
   },
   "devDependencies": {

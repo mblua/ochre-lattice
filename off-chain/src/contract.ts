@@ -1,301 +1,563 @@
+// Ochre Grants off-chain client. Browser-safe: no Node-only imports, so a
+// frontend can import it next to a CIP-30 wallet. Node helpers (env, mnemonic
+// wallets) live in ./node.ts.
+//
+// Builds on @contracts-library/meshjs (linear vesting + settings builders) and
+// adds our `grant_receipt` policy: one tx = vesting lock(s) + fee + receipts.
+
 import {
   applyParamsToScript,
-  builtinByteString,
-  BuiltinByteString,
-  BuiltTx,
-  deserializeDatum,
-  Integer,
-  IFetcher,
-  ISubmitter,
-  List,
-  mConStr0,
-  mConStr1,
+  type BuiltTx,
+  deserializeAddress,
+  type IFetcher,
+  type ISubmitter,
   mint,
-  NetworkInput,
+  type NetworkInput,
   output,
-  outputReference,
+  referenceInput,
   resolveScriptHash,
   spend,
-  stringToHex,
+  toMeshUtxo,
   TxBuilder,
-  TxWallet,
-  UTxO,
+  type TxWallet,
+  type UTxO,
+  validity,
 } from "@meshsdk/core";
+import {
+  applyParts,
+  claimParts,
+  type Credential,
+  launchParts,
+  proposeParts,
+  requiredRemainder,
+  SETTINGS_TOKEN_NAME,
+  settingsScriptAddress,
+  settingsTypedScript,
+  type VestedAsset,
+  type VestingDatum,
+  vestedQuantity,
+  vestingDatumToData,
+  vestingScript,
+  vestingScriptAddress,
+} from "@contracts-library/meshjs";
 
 import { bundledBlueprint } from "./blueprint.generated.js";
+import {
+  computeFee,
+  type FeeConfig,
+  feeSettingsFromCbor,
+  feeSettingsToData,
+  minRecoveryTime,
+  mintReceiptsRedeemer,
+  type OutRef,
+  outRefToData,
+  receiptName,
+  settingsDatumFromCbor,
+  vestingDatumFromCbor,
+} from "./data.js";
+import type { OchreDeployment } from "./deployment.js";
 
-// Core, framework-agnostic bindings for the GiftCard contract. This module has
-// no Node-only dependencies (no `fs`), so it is safe to import in a browser
-// frontend as well as a backend. The on-chain blueprint is bundled in at build
-// time from ../blueprint/plutus.json (see scripts/bundle-blueprint.mjs), so the
-// contract always knows its validators — consumers never supply them.
+export * from "./data.js";
+export * from "./deployment.js";
 
-/** Plutus language version the on-chain validators are compiled to. */
+/** Plutus language version of every script here. */
 export const LANGUAGE_VERSION = "V3" as const;
 
-/**
- * Shape of the CIP-57 blueprint produced by the on-chain `aiken build`. Only
- * the fields this library reads are named; the index signatures tolerate the
- * many other fields a real plutus.json carries (preamble, redeemer, datum, …).
- */
+/** CIP-57 blueprint shape (only the fields read here are named). */
 export type Blueprint = {
-  validators: { title: string; compiledCode: string; [key: string]: unknown }[];
+  validators: { title: string; compiledCode: string; hash?: string; [key: string]: unknown }[];
   [key: string]: unknown;
 };
 
-/** The two compiled validators the GiftCard flow needs. */
-export type GiftCardValidators = {
-  /** Compiled code of the `gift_card` minting policy. */
-  giftCard: string;
-  /** Compiled code of the `redeem` spending validator. */
-  redeem: string;
-};
-
-/** A reference to the seed UTxO that parameterises a gift card. */
-export type SeedUtxo = {
-  txHash: string;
-  outputIndex: number;
-};
-
-/**
- * The parameterised scripts and derived identifiers for a single gift card.
- * Useful on a frontend to display the policy id / script address without
- * building a transaction.
- */
-export type GiftCardScripts = {
-  giftCardScript: string;
-  policyId: string;
-  redeemScript: string;
-  redeemAddress: string;
-  /** The full asset unit (policy id + hex token name) of the gift-card token. */
-  unit: string;
-};
-
-// Aiken prefixes validator titles with their module name, e.g.
-// "giftcard.gift_card.mint". We match on the "<validator>.<purpose>" suffix so
-// the lookup is independent of the module (file) name.
+/** Find a validator's compiled code by its "<validator>.<purpose>" suffix. */
 export function findValidator(blueprint: Blueprint, suffix: string): string {
-  const validator = blueprint.validators.find(
-    (v) => v.title === suffix || v.title.endsWith(`.${suffix}`),
-  );
-  if (!validator) {
-    const known = blueprint.validators.map((v) => v.title).join(", ");
-    throw new Error(
-      `Validator "${suffix}" not found in blueprint. Available: ${known}`,
-    );
+  const v = blueprint.validators.find((x) => x.title === suffix || x.title.endsWith(`.${suffix}`));
+  if (!v) {
+    const known = blueprint.validators.map((x) => x.title).join(", ");
+    throw new Error(`Validator "${suffix}" not found in blueprint. Available: ${known}`);
   }
-  return validator.compiledCode;
+  return v.compiledCode;
 }
 
-/** Pull the gift_card (mint) and redeem (spend) validators out of a blueprint. */
-export function getGiftCardValidators(blueprint: Blueprint): GiftCardValidators {
-  return {
-    giftCard: findValidator(blueprint, "gift_card.mint"),
-    redeem: findValidator(blueprint, "redeem.spend"),
-  };
-}
-
-/** The blueprint inlined at build time, or null if none was bundled. */
 export { bundledBlueprint };
 
-/** Whether a blueprint was bundled into this build. */
 export function hasBundledBlueprint(): boolean {
   return bundledBlueprint !== null;
 }
 
-/**
- * The GiftCard validators bundled at build time. Throws if none was bundled —
- * build the on-chain component and run the off-chain `just build`, or pass
- * `validators` to the contract explicitly.
- */
-export function getBundledValidators(): GiftCardValidators {
-  if (bundledBlueprint === null) {
-    throw new Error(
-      "No blueprint was bundled into this build. Build the on-chain component " +
-        "(its `just build` writes ../blueprint/plutus.json), then run the " +
-        "off-chain `just build`; or pass `validators` to GiftCardContract.",
-    );
-  }
-  return getGiftCardValidators(bundledBlueprint);
+/** Unparameterised compiled code of `grant_receipt` from the bundled blueprint. */
+export function grantReceiptCompiledCode(): string {
+  if (bundledBlueprint === null)
+    throw new Error("No blueprint bundled: run the on-chain `just build`, then the off-chain build.");
+  return findValidator(bundledBlueprint, "grant_receipt.mint");
+}
+
+/** Parameters of the `grant_receipt` policy (all fixed in its hash). */
+export type ReceiptParams = {
+  vestingHash: string;
+  settingsPolicyId: string;
+  settingsTokenName: string;
+  lovelaceCap: number;
+  minRecoveryGapMs: number;
+};
+
+/** The parameterised `grant_receipt` script and its policy id. */
+export function grantReceiptScript(p: ReceiptParams): { code: string; version: "V3"; policyId: string } {
+  const code = applyParamsToScript(
+    grantReceiptCompiledCode(),
+    [
+      p.vestingHash,
+      p.settingsPolicyId,
+      p.settingsTokenName,
+      BigInt(p.lovelaceCap),
+      BigInt(p.minRecoveryGapMs),
+    ],
+    "Mesh",
+  );
+  return { code, version: LANGUAGE_VERSION, policyId: resolveScriptHash(code, LANGUAGE_VERSION) };
+}
+
+/** Hash of the library linear vesting script (unparameterised). */
+export function vestingScriptHash(): string {
+  const s = vestingScript();
+  return resolveScriptHash(s.code, s.version);
+}
+
+/** A Mesh provider: reads chain state and submits. */
+export type OchreProvider = IFetcher & ISubmitter;
+
+/** One asset of a grant. `unit` is "lovelace" or policy id + hex asset name. */
+export type GrantAsset = { unit: string; quantity: bigint };
+
+/** What the employer asks for: one grant. */
+export type GrantInput = {
+  /** Bech32 address (its payment key is used) or a 28-byte key hash (hex). */
+  beneficiary: string;
+  /** Assets vested on the schedule. Max 9 (the receipt takes the 10th slot). */
+  assets: GrantAsset[];
+  /** POSIX ms. */
+  startTime: number;
+  endTime: number;
+  /** POSIX ms. Default: the earliest the policy accepts (see `minRecoveryTime`). */
+  recoveryTime?: number;
+};
+
+/** A receipt-backed grant found on-chain. */
+export type Grant = {
+  utxo: UTxO;
+  /** Receipt unit (policy id + name): the grant's stable id across claims. */
+  receiptUnit: string;
+  datum: VestingDatum;
+  /** Per scheduled asset (receipt excluded). */
+  assets: {
+    unit: string;
+    total: bigint;
+    /** Still locked now. */
+    locked: bigint;
+    /** Vested by `nowMs` per the schedule. */
+    vested: bigint;
+    /** Claimable by `nowMs`: locked - (total - vested), floored at 0. */
+    claimable: bigint;
+  }[];
+};
+
+/** Current and pending fee config, from the Settings UTxO. */
+export type FeeSettingsView = {
+  utxo: UTxO;
+  current: FeeConfig;
+  next: FeeConfig | null;
+  nextApplyMs: number | null;
+};
+
+const unitOf = (a: VestedAsset) => (a.policyId === "" ? "lovelace" : a.policyId + a.assetName);
+
+/** Payment key hash of a bech32 address, or the hash itself. */
+export function keyHashOf(addressOrHash: string): string {
+  if (/^[0-9a-f]{56}$/i.test(addressOrHash)) return addressOrHash.toLowerCase();
+  const { pubKeyHash } = deserializeAddress(addressOrHash);
+  if (!pubKeyHash) throw new Error(`${addressOrHash} has no payment key hash`);
+  return pubKeyHash;
 }
 
 /**
- * Where the contract reads the chain and sends transactions. Every Mesh
- * provider (BlockfrostProvider, YaciProvider, ...) is both.
+ * Default validity window of a grant tx (ms after now). Must stay inside the
+ * ledger's time-forecast horizon: fine on preprod (~36 h), too long for a
+ * Yaci devnet, which uses `txTtlMs` ~60 s.
  */
-export type GiftCardProvider = IFetcher & ISubmitter;
+export const GRANT_TX_TTL_MS = 10 * 60_000;
+/** Lovelace floor for a grant that schedules some ada (min-UTxO room). */
+export const GRANT_MIN_LOVELACE = 3_000_000n;
+/** Max scheduled assets per grant (+1 receipt = 10, the on-chain limit). */
+export const MAX_GRANT_ASSETS = 9;
 
-/**
- * The lovelace and assets to lock in a gift card, by unit (policy id + hex
- * asset name); amounts are bigint, e.g. `{ lovelace: 5_000_000n }`.
- */
-export type GiftValue = { lovelace?: bigint } & Record<string, bigint>;
+/** Build a sorted, validated vesting bundle (receipt included). */
+export function grantBundle(assets: GrantAsset[], receiptPolicyId: string, receiptNameHex: string): VestedAsset[] {
+  if (assets.length === 0) throw new Error("A grant needs at least one asset");
+  if (assets.length > MAX_GRANT_ASSETS) throw new Error(`At most ${MAX_GRANT_ASSETS} assets per grant`);
+  const entries: VestedAsset[] = assets.map((a) => {
+    if (a.quantity <= 0n) throw new Error(`Amount of ${a.unit} must be > 0`);
+    return a.unit === "lovelace"
+      ? { policyId: "", assetName: "", total: a.quantity }
+      : { policyId: a.unit.slice(0, 56), assetName: a.unit.slice(56), total: a.quantity };
+  });
+  entries.push({ policyId: receiptPolicyId, assetName: receiptNameHex, total: 1n });
+  entries.sort((x, y) =>
+    x.policyId === y.policyId
+      ? x.assetName < y.assetName ? -1 : x.assetName > y.assetName ? 1 : 0
+      : x.policyId < y.policyId ? -1 : 1,
+  );
+  for (let i = 1; i < entries.length; i++) {
+    if (entries[i].policyId === entries[i - 1].policyId && entries[i].assetName === entries[i - 1].assetName)
+      throw new Error(`Duplicate asset ${unitOf(entries[i])}`);
+  }
+  return entries;
+}
 
-export type GiftCardContractInput = {
-  /**
-   * Reads chain state (UTxOs, protocol parameters, cost models) and submits.
-   * Give a MeshWallet the same provider object: its UTxO reads are cached for
-   * 10 s, and a submit through this provider clears that cache.
-   */
-  provider: GiftCardProvider;
-  /**
-   * The network transactions are built for: "preview", "preprod", "mainnet",
-   * or a devnet's `customNetwork(...)`. Every address is checked against it.
-   */
+export type OchreClientInput = {
+  provider: OchreProvider;
+  /** "preprod", or a devnet's `customNetwork(...)`. */
   network: NetworkInput;
-  /**
-   * The wallet that pays, gets the change, and signs: a MeshWallet (backend)
-   * or a CIP-30 wallet API (frontend).
-   */
-  wallet: TxWallet;
+  deployment: OchreDeployment;
+  /** Grant tx validity window in ms (default `GRANT_TX_TTL_MS`). */
+  txTtlMs?: number;
 };
 
-export class GiftCardContract {
-  private readonly provider: GiftCardProvider;
-  private readonly wallet: TxWallet;
-  private readonly builder: TxBuilder;
-  private readonly giftCardCompiledCode: string;
-  private readonly redeemCompiledCode: string;
+export class OchreClient {
+  readonly provider: OchreProvider;
+  readonly deployment: OchreDeployment;
+  readonly builder: TxBuilder;
+  readonly receipt: { code: string; version: "V3"; policyId: string };
+  readonly txTtlMs: number;
 
-  constructor(input: GiftCardContractInput) {
+  constructor(input: OchreClientInput) {
     this.provider = input.provider;
-    this.wallet = input.wallet;
-    // One builder builds every transaction. It reads protocol parameters and
-    // cost models from the provider, and works out the scripts' execution
-    // units with Mesh's local evaluator: no provider evaluation endpoint needed.
+    this.txTtlMs = input.txTtlMs ?? GRANT_TX_TTL_MS;
+    this.deployment = input.deployment;
     this.builder = new TxBuilder({ network: input.network, provider: input.provider });
-    const validators = getBundledValidators();
-    this.giftCardCompiledCode = validators.giftCard;
-    this.redeemCompiledCode = validators.redeem;
+    const d = input.deployment;
+    this.receipt = grantReceiptScript({
+      vestingHash: d.vesting.scriptHash,
+      settingsPolicyId: d.settings.policyId,
+      settingsTokenName: d.settings.tokenName,
+      lovelaceCap: d.receipt.lovelaceCap,
+      minRecoveryGapMs: d.receipt.minRecoveryGapMs,
+    });
+    if (this.receipt.policyId !== d.receipt.policyId)
+      throw new Error(
+        `Receipt policy mismatch: deployment says ${d.receipt.policyId}, the bundled script gives ${this.receipt.policyId}`,
+      );
+    if (vestingScriptHash() !== d.vesting.scriptHash)
+      throw new Error("Vesting script hash differs from @contracts-library/meshjs");
   }
 
-  /** Apply the (token name, seed UTxO) parameters to the one-shot mint policy. */
-  private giftCardCbor(
-    tokenNameHex: string,
-    utxoTxHash: string,
-    utxoTxId: number,
-  ): string {
-    return applyParamsToScript(
-      this.giftCardCompiledCode,
-      [builtinByteString(tokenNameHex), outputReference(utxoTxHash, utxoTxId)],
-      "JSON",
-    );
-  }
-
-  /** Apply the (token name, policy id) parameters to the redeem spend script. */
-  private redeemCbor(tokenNameHex: string, policyId: string): string {
-    return applyParamsToScript(this.redeemCompiledCode, [tokenNameHex, policyId]);
+  get vestingAddress(): string {
+    return this.deployment.vesting.address;
   }
 
   /**
-   * Derive the parameterised scripts, policy id, and redeem address for a gift
-   * card seeded by `seedUtxo`. Pure: no wallet or network access, so it is safe
-   * to call from a frontend to preview an address.
+   * Earliest `recoveryTime` a grant ending at `endTimeMs` can use if it is
+   * created at `nowMs` (the form's minimum). Uses this client's tx window.
    */
-  getScripts(tokenName: string, seedUtxo: SeedUtxo): GiftCardScripts {
-    const tokenNameHex = stringToHex(tokenName);
-    const giftCardScript = this.giftCardCbor(
-      tokenNameHex,
-      seedUtxo.txHash,
-      seedUtxo.outputIndex,
-    );
-    const policyId = resolveScriptHash(giftCardScript, LANGUAGE_VERSION);
-    const redeemScript = this.redeemCbor(tokenNameHex, policyId);
-    return {
-      giftCardScript,
-      policyId,
-      redeemScript,
-      redeemAddress: this.builder.scriptAddress({
-        code: redeemScript,
-        version: LANGUAGE_VERSION,
-      }),
-      unit: policyId + tokenNameHex,
-    };
+  minRecoveryTime(endTimeMs: number, nowMs = Date.now()): number {
+    return minRecoveryTime(endTimeMs, nowMs + this.txTtlMs, this.deployment.receipt.minRecoveryGapMs);
   }
 
-  /**
-   * Build a transaction that mints a unique gift-card token and locks
-   * `giftValue` at the redeem script address. Returns the built, UNSIGNED
-   * transaction: `await built.sign()` then `await built.submit()` (the wallet
-   * signs), or hand `built.tx` to your own signer.
-   */
-  createGiftCard = async (
-    tokenName: string,
-    giftValue: GiftValue,
-  ): Promise<BuiltTx> => {
-    // The one-shot policy is parameterised by a UTxO the transaction spends,
-    // so the token can never be minted again: take one of the wallet's.
-    const { utxos } = await this.builder.readPayer(this.wallet);
-    const seed = utxos[0];
-    if (seed === undefined) throw new Error("No UTxOs found in wallet");
-    const tokenNameHex = stringToHex(tokenName);
-    const { giftCardScript, redeemAddress, unit } = this.getScripts(tokenName, seed);
+  // ------------------------------------------------------------ fees
 
-    return this.builder.build(
+  /** The Settings UTxO and its current/pending fee config. */
+  async readFeeSettings(): Promise<FeeSettingsView> {
+    const { address, policyId, tokenName } = this.deployment.settings;
+    const utxos = await this.provider.fetchAddressUTxOs(address, policyId + tokenName);
+    const utxo = utxos.find((u) => u.output.amount.some((a) => a.unit === policyId + tokenName));
+    if (!utxo?.output.plutusData) throw new Error("Settings UTxO not found");
+    return { utxo, ...feeSettingsFromCbor(utxo.output.plutusData, this.deployment.networkId) };
+  }
+
+  /** Fee for a batch of grants under `config`. */
+  feeFor(config: FeeConfig, grants: GrantInput[]): bigint {
+    return computeFee(
+      config,
+      grants.map((g) => g.assets.filter((a) => a.unit === "lovelace").reduce((s, a) => s + a.quantity, 0n)),
+    );
+  }
+
+  // ------------------------------------------------------------ grants
+
+  /**
+   * Build ONE tx creating `grants` (1..n): a vesting output per grant holding
+   * its receipt, the fee to the treasury (tagged with the seed), and the
+   * receipt mint. Returns the unsigned tx: `await tx.sign(); await tx.submit()`.
+   */
+  async createGrants(
+    wallet: TxWallet,
+    grants: GrantInput[],
+    opts: { nowMs?: number } = {},
+  ): Promise<{ tx: BuiltTx; receiptUnits: string[]; fee: bigint; seed: OutRef }> {
+    if (grants.length === 0) throw new Error("No grants");
+    const now = opts.nowMs ?? Date.now();
+    const until = now + this.txTtlMs;
+    const gap = this.deployment.receipt.minRecoveryGapMs;
+
+    const payer = await this.builder.readPayer(wallet);
+    const seedUtxo = payer.utxos[0];
+    if (!seedUtxo) throw new Error("The wallet has no UTxOs");
+    const seed: OutRef = { txHash: seedUtxo.txHash, outputIndex: seedUtxo.outputIndex };
+    const locker: Credential = { kind: "key", hash: keyHashOf(payer.changeAddress) };
+
+    const settings = await this.readFeeSettings();
+    const fee = this.feeFor(settings.current, grants);
+
+    const receiptUnits: string[] = [];
+    const grantOutputs = grants.map((g, i) => {
+      if (!(g.startTime < g.endTime)) throw new Error(`Grant ${i}: start must be before end`);
+      const minRec = minRecoveryTime(g.endTime, until, gap);
+      const recoveryTime = g.recoveryTime ?? minRec;
+      if (recoveryTime < minRec)
+        throw new Error(`Grant ${i}: recoveryTime must be >= ${new Date(minRec).toISOString()}`);
+      const name = receiptName(seed, i);
+      receiptUnits.push(this.receipt.policyId + name);
+      const datum: VestingDatum = {
+        beneficiary: { kind: "key", hash: keyHashOf(g.beneficiary) },
+        locker,
+        vesting: grantBundle(g.assets, this.receipt.policyId, name),
+        startTime: g.startTime,
+        endTime: g.endTime,
+        recoveryTime,
+      };
+      const value: Record<string, bigint> = {};
+      for (const a of datum.vesting) value[unitOf(a)] = a.total;
+      // Scheduled ada below the floor gets min-UTxO room (on-chain cap allows it);
+      // no scheduled ada: leave lovelace out and the builder adds the minimum.
+      if (value.lovelace !== undefined && value.lovelace < GRANT_MIN_LOVELACE) value.lovelace = GRANT_MIN_LOVELACE;
+      return output({
+        address: this.vestingAddress,
+        value,
+        datum: { type: "inline", data: vestingDatumToData(datum) },
+      });
+    });
+
+    const tx = await this.builder.build(
       [
-        spend.pubKey({ utxo: seed, label: "seed" }),
-        mint.plutus({
-          script: { code: giftCardScript, version: LANGUAGE_VERSION },
-          redeemer: { data: mConStr0([]) },
-          assets: { [tokenNameHex]: 1n },
-        }),
+        spend.pubKey({ utxo: seedUtxo }),
+        referenceInput({ utxo: settings.utxo }),
+        ...grantOutputs,
         output({
-          address: redeemAddress,
-          value: { ...giftValue, [unit]: 1n },
-          // The redeem side re-derives the scripts from this datum.
-          datum: {
-            type: "inline",
-            data: [seed.txHash, seed.outputIndex, tokenNameHex],
-          },
-          label: "giftCard",
-        }),
-      ],
-      { payer: this.wallet },
-    );
-  };
-
-  /**
-   * Build a transaction that burns a gift-card token and releases the locked
-   * assets to the wallet. `giftCardUtxo` is the UTxO sitting at the redeem
-   * script address (see `getGiftCardUtxo`). Returns the built, UNSIGNED
-   * transaction, as `createGiftCard` does.
-   */
-  redeemGiftCard = async (giftCardUtxo: UTxO): Promise<BuiltTx> => {
-    const inlineDatum = deserializeDatum<List>(
-      giftCardUtxo.output.plutusData!,
-    ).list;
-    const paramTxHash = (inlineDatum[0] as BuiltinByteString).bytes;
-    const paramTxId = Number((inlineDatum[1] as Integer).int);
-    const tokenNameHex = (inlineDatum[2] as BuiltinByteString).bytes;
-
-    const giftCardScript = this.giftCardCbor(tokenNameHex, paramTxHash, paramTxId);
-    const policyId = resolveScriptHash(giftCardScript, LANGUAGE_VERSION);
-    const redeemScript = this.redeemCbor(tokenNameHex, policyId);
-
-    return this.builder.build(
-      [
-        spend.plutus({
-          utxo: giftCardUtxo,
-          script: { code: redeemScript, version: LANGUAGE_VERSION },
-          redeemer: { data: "" },
-          label: "giftCard",
+          address: settings.current.treasury,
+          value: { lovelace: fee },
+          datum: { type: "inline", data: outRefToData(seed) },
         }),
         mint.plutus({
-          script: { code: giftCardScript, version: LANGUAGE_VERSION },
-          redeemer: { data: mConStr1([]) },
-          assets: { [tokenNameHex]: -1n },
+          script: { code: this.receipt.code, version: this.receipt.version },
+          redeemer: { data: mintReceiptsRedeemer(seed) },
+          assets: Object.fromEntries(grants.map((_, i) => [receiptName(seed, i), 1n])),
         }),
+        validity({ until }),
       ],
-      { payer: this.wallet },
+      { payer: wallet },
     );
-  };
+    return { tx, receiptUnits, fee, seed };
+  }
 
   /**
-   * Find the gift-card UTxO produced by a `createGiftCard` transaction: the
-   * output carrying an inline datum (the one locked at the redeem address).
+   * Receipt-backed grants: UTxOs at the vesting address holding exactly one
+   * token of our receipt policy. Never lists other UTxOs at the shared
+   * vesting address. Reads through the provider's `fetchAddressUTxOs`.
    */
-  getGiftCardUtxo = async (txHash: string): Promise<UTxO | undefined> => {
-    const utxos = await this.provider.fetchUTxOs(txHash);
-    return utxos.find((u) => u.output.plutusData !== undefined);
+  async listGrants(filter: { beneficiary?: string; locker?: string } = {}, nowMs = Date.now()): Promise<Grant[]> {
+    const utxos = await this.provider.fetchAddressUTxOs(this.vestingAddress);
+    const pid = this.receipt.policyId;
+    const grants: Grant[] = [];
+    for (const utxo of utxos) {
+      const receipts = utxo.output.amount.filter((a) => a.unit.startsWith(pid) && a.unit !== "lovelace");
+      if (receipts.length !== 1 || receipts[0].quantity !== "1" || !utxo.output.plutusData) continue;
+      let datum: VestingDatum;
+      try {
+        datum = vestingDatumFromCbor(utxo.output.plutusData);
+      } catch {
+        continue;
+      }
+      const receiptUnit = receipts[0].unit;
+      if (!datum.vesting.some((a) => a.policyId + a.assetName === receiptUnit && a.total === 1n)) continue;
+      if (filter.beneficiary && (datum.beneficiary.kind !== "key" || datum.beneficiary.hash !== keyHashOf(filter.beneficiary)))
+        continue;
+      if (filter.locker && (datum.locker.kind !== "key" || datum.locker.hash !== keyHashOf(filter.locker))) continue;
+      grants.push({ utxo, receiptUnit, datum, assets: grantAssets(utxo, datum, pid, nowMs) });
+    }
+    return grants;
+  }
+
+  /** Grants where the wallet is the beneficiary. */
+  async listGrantsForBeneficiary(wallet: TxWallet): Promise<Grant[]> {
+    const { changeAddress } = await this.builder.readPayer(wallet);
+    return this.listGrants({ beneficiary: changeAddress });
+  }
+
+  /** Grants the wallet created (it is the locker): the employer dashboard. */
+  async listGrantsByReceipt(wallet: TxWallet): Promise<Grant[]> {
+    const { changeAddress } = await this.builder.readPayer(wallet);
+    return this.listGrants({ locker: changeAddress });
+  }
+
+  /** Re-find a grant by its receipt unit (it moves on every claim). */
+  async findGrant(receiptUnit: string, nowMs = Date.now()): Promise<Grant | undefined> {
+    return (await this.listGrants({}, nowMs)).find((g) => g.receiptUnit === receiptUnit);
+  }
+
+  /**
+   * Claim what has vested (beneficiary). The library builder keeps the rest,
+   * the receipt included, in a continuation with the same datum.
+   */
+  async claim(wallet: TxWallet, grant: Grant, opts: { nowMs?: number } = {}): Promise<BuiltTx> {
+    // A little in the past: the node checks `from` against its (lagging) tip.
+    const validFrom = (opts.nowMs ?? Date.now()) - 60_000;
+    return this.builder.build(
+      claimParts({
+        vestingUtxo: grant.utxo,
+        datum: grant.datum,
+        validFrom,
+        minUtxoLovelace: GRANT_MIN_LOVELACE,
+      }),
+      { payer: wallet },
+    );
+  }
+
+  // ------------------------------------------------------------ settings admin
+
+  /** The Settings script of this deployment (library `settings_typed`). */
+  settingsScript() {
+    const s = this.deployment.settings;
+    return settingsTypedScript({
+      seedUtxo: s.seed,
+      proposeAuth: { kind: "key", hash: s.adminKeyHash },
+      applyAuth: { kind: "key", hash: s.adminKeyHash },
+      applyDelay: s.applyDelayMs,
+      settingsTokenName: s.tokenName,
+    });
+  }
+
+  /** Propose a new fee config (admin). Applies after `applyDelayMs`. */
+  async proposeFee(adminWallet: TxWallet, next: FeeConfig, opts: { nowMs?: number } = {}): Promise<BuiltTx> {
+    const s = await this.readFeeSettings();
+    return this.builder.build(
+      proposeParts({
+        script: this.settingsScript(),
+        settingsUtxo: s.utxo,
+        datum: settingsDatumFromCbor(s.utxo.output.plutusData!),
+        newValue: feeSettingsToData(next),
+        // From a minute back (nodes check `from` against a lagging tip), so the
+        // window must reach past now: valid until now + 60 s. `next_apply` is
+        // that upper bound + apply_delay.
+        validFrom: (opts.nowMs ?? Date.now()) - 60_000,
+        ttlMs: 120_000,
+        proposeAuth: { kind: "key", hash: this.deployment.settings.adminKeyHash },
+        applyDelay: this.deployment.settings.applyDelayMs,
+      }),
+      { payer: adminWallet },
+    );
+  }
+
+  /** Apply the pending fee config once `nextApplyMs` has passed (admin). */
+  async applyFee(adminWallet: TxWallet, opts: { nowMs?: number } = {}): Promise<BuiltTx> {
+    const s = await this.readFeeSettings();
+    const datum = settingsDatumFromCbor(s.utxo.output.plutusData!);
+    const now = opts.nowMs ?? Date.now();
+    return this.builder.build(
+      applyParts({
+        script: this.settingsScript(),
+        settingsUtxo: s.utxo,
+        datum,
+        validFrom: Math.max(datum.nextApply ?? now, now - 60_000),
+        applyAuth: { kind: "key", hash: this.deployment.settings.adminKeyHash },
+      }),
+      { payer: adminWallet },
+    );
+  }
+}
+
+function grantAssets(utxo: UTxO, datum: VestingDatum, receiptPolicy: string, nowMs: number): Grant["assets"] {
+  const required = new Map(requiredRemainder(datum, nowMs).map((r) => [unitOf(r), r.total] as const));
+  return datum.vesting
+    .filter((a) => a.policyId !== receiptPolicy)
+    .map((a) => {
+      const unit = unitOf(a);
+      const locked = BigInt(utxo.output.amount.find((x) => x.unit === unit)?.quantity ?? "0");
+      const vested = vestedQuantity(a.total, datum.startTime, datum.endTime, nowMs);
+      const need = required.get(unit) ?? 0n;
+      const claimable = locked > need ? locked - need : 0n;
+      return { unit, total: a.total, locked, vested, claimable };
+    });
+}
+
+/**
+ * Launch the fee Settings (admin wallet pays and signs) and derive the whole
+ * deployment record. `receipt` params must pass `assertSafeReceiptParams` on
+ * preprod (the caller checks).
+ */
+export async function launchOchre(input: {
+  provider: OchreProvider;
+  network: NetworkInput;
+  networkName: string;
+  networkId: 0 | 1;
+  adminWallet: TxWallet;
+  feeConfig: FeeConfig;
+  applyDelayMs: number;
+  lovelaceCap: number;
+  minRecoveryGapMs: number;
+}): Promise<{ tx: BuiltTx; deployment: OchreDeployment }> {
+  const builder = new TxBuilder({ network: input.network, provider: input.provider });
+  const payer = await builder.readPayer(input.adminWallet);
+  const seedUtxo = payer.utxos[0];
+  if (!seedUtxo) throw new Error("The admin wallet has no UTxOs");
+  const seed: OutRef = { txHash: seedUtxo.txHash, outputIndex: seedUtxo.outputIndex };
+  const adminKeyHash = keyHashOf(payer.changeAddress);
+  const admin: Credential = { kind: "key", hash: adminKeyHash };
+  const script = settingsTypedScript({
+    seedUtxo: seed,
+    proposeAuth: admin,
+    applyAuth: admin,
+    applyDelay: input.applyDelayMs,
+    settingsTokenName: SETTINGS_TOKEN_NAME,
+  });
+  const settingsPolicyId = resolveScriptHash(script.code, script.version);
+  const tx = await builder.build(
+    launchParts({
+      script,
+      seedUtxo: toMeshUtxo(seedUtxo),
+      datum: { current: feeSettingsToData(input.feeConfig), next: null, nextApply: null },
+      applyAuth: admin,
+      networkId: input.networkId,
+      // Our fee config datum (treasury address) needs more than the 1.5 ADA default.
+      minUtxoLovelace: 3_000_000n,
+    }),
+    { payer: input.adminWallet },
+  );
+  const vestingHash = vestingScriptHash();
+  const receipt = grantReceiptScript({
+    vestingHash,
+    settingsPolicyId,
+    settingsTokenName: SETTINGS_TOKEN_NAME,
+    lovelaceCap: input.lovelaceCap,
+    minRecoveryGapMs: input.minRecoveryGapMs,
+  });
+  const deployment: OchreDeployment = {
+    network: input.networkName,
+    networkId: input.networkId,
+    library: { aiken: "input-output-hk/contracts-library-aiken@v0.2.0", meshjs: "@contracts-library/meshjs@0.2.0" },
+    vesting: { scriptHash: vestingHash, address: vestingScriptAddress(input.networkId) },
+    settings: {
+      policyId: settingsPolicyId,
+      tokenName: SETTINGS_TOKEN_NAME,
+      address: settingsScriptAddress(script, input.networkId),
+      seed,
+      adminKeyHash,
+      applyDelayMs: input.applyDelayMs,
+      launchTxHash: tx.txHash,
+    },
+    receipt: {
+      policyId: receipt.policyId,
+      lovelaceCap: input.lovelaceCap,
+      minRecoveryGapMs: input.minRecoveryGapMs,
+    },
   };
+  return { tx, deployment };
 }
