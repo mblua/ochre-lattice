@@ -39,7 +39,7 @@ export function createMockApi(opts: MockOptions = {}): OchreApi {
   const settings: FeeSettings = {
     current: { feeBps: 20, flatFeeLovelace: 5_000_000n, treasury: MOCK_TREASURY },
     next: { feeBps: 25, flatFeeLovelace: 5_000_000n, treasury: MOCK_TREASURY },
-    nextApplyMs: t0 + 15 * 60_000,
+    nextApplyMs: t0 + 24 * 3_600_000, // preprod apply_delay = 1 day
   };
 
   function addGrant(input: GrantInput, lockerKeyHash: string, txHash: string, index: number): Grant {
