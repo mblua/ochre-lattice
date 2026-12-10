@@ -233,6 +233,7 @@ function GrantRow(props: {
             autoComplete="off"
             spellCheck={false}
           />
+          <span className="hint">Ask the beneficiary for their wallet's main (first) receive address.</span>
         </label>
         <label htmlFor={field("ada")}>
           ADA amount

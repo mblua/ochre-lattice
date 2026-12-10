@@ -113,19 +113,19 @@ export function createMockApi(opts: MockOptions = {}): OchreApi {
 
     async listGrantsByReceipt(wallet) {
       await sleep(latency / 3);
-      return structuredClone(grants.filter((g) => g.lockerKeyHash === wallet.keyHash));
+      return structuredClone(grants.filter((g) => wallet.keyHashes.includes(g.lockerKeyHash)));
     },
 
     async listGrantsForBeneficiary(wallet) {
       seedBeneficiary(wallet);
       await sleep(latency / 3);
-      return structuredClone(grants.filter((g) => g.beneficiaryKeyHash === wallet.keyHash));
+      return structuredClone(grants.filter((g) => wallet.keyHashes.includes(g.beneficiaryKeyHash)));
     },
 
     async claim(wallet, grant) {
       const g = grants.find((x) => x.receiptUnit === grant.receiptUnit);
       if (!g) throw new Error("Grant not found");
-      if (g.beneficiaryKeyHash !== wallet.keyHash) throw new Error("Only the beneficiary can claim this grant");
+      if (!wallet.keyHashes.includes(g.beneficiaryKeyHash)) throw new Error("Only the beneficiary can claim this grant");
       const t = now();
       const amounts = g.assets.map((a) => claimableNow(a, g.startMs, g.endMs, t));
       if (amounts.every((x) => x === 0n)) throw new Error("Nothing to claim yet");

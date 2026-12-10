@@ -56,8 +56,7 @@ function fakeClient(over: Partial<ClientLike> = {}) {
     })),
     minRecoveryTime: vi.fn((end: number, now: number = Date.now()) => Math.max(end, now + 600_000) + MIN_RECOVERY_GAP_MS),
     createGrants: vi.fn(async () => ({ tx, receiptUnits: [RECEIPT], fee: 5_200_000n, seed: { txHash: "00", outputIndex: 0 } })),
-    listGrantsByReceipt: vi.fn(async () => [rawGrant()]),
-    listGrantsForBeneficiary: vi.fn(async () => [rawGrant()]),
+    listGrants: vi.fn(async () => [rawGrant()]),
     findGrant: vi.fn(async () => rawGrant("bb".repeat(32))),
     claim: vi.fn(async () => tx),
     ...over,
@@ -72,6 +71,7 @@ const wallet = (keyHash: string): ConnectedWallet => ({
   api: { getNetworkId: async () => 0, getChangeAddress: async () => "", getUtxos: async () => [], signTx: async () => "" },
   address: addressFromKeyHash(keyHash),
   keyHash,
+  keyHashes: [keyHash],
 });
 
 describe("mapping to/from the off-chain client", () => {
@@ -143,6 +143,20 @@ describe("live api over a fake client", () => {
     await api.claim(wallet(BEN_KEY), g); // cache dropped after a claim
     expect(raw.findGrant).toHaveBeenCalledOnce();
     expect(raw.claim.mock.calls[1][1].utxo.input.txHash).toBe("bb".repeat(32));
+  });
+  it("lists by every wallet key (multi-address wallets), with one scan", async () => {
+    const { client, raw } = fakeClient();
+    const api = createLiveApiFromClient(client);
+    const other = "99".repeat(28);
+    expect(await api.listGrantsForBeneficiary(wallet(other))).toHaveLength(0);
+    const multi = { ...wallet(other), keyHashes: [other, BEN_KEY] };
+    expect(await api.listGrantsForBeneficiary(multi)).toHaveLength(1);
+    expect(await api.listGrantsByReceipt({ ...wallet(other), keyHashes: [other, EMP_KEY] })).toHaveLength(1);
+    expect(raw.listGrants).toHaveBeenCalledTimes(3);
+    expect(raw.listGrants.mock.calls[0][0]).toEqual({});
+    const [g] = await api.listGrantsForBeneficiary(multi);
+    await api.claim(multi, g); // beneficiary key is a non-change key of this wallet
+    expect(raw.claim).toHaveBeenCalledOnce();
   });
   it("only the beneficiary may claim; gone grants explain themselves", async () => {
     const api = createLiveApiFromClient(fakeClient().client);
