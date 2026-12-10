@@ -115,6 +115,8 @@ run there.
   query by receipt policy instead.
 - After `recovery_time` the employer can take everything left, vested or
   not (library `Cancel`). Beneficiaries should claim before then.
+- A receipt re-locked with its original datum after `end_time` shows the
+  finished grant again; its funds are claimable at once by the beneficiary.
 - A script beneficiary needs a registered stake credential to claim.
 - Fee changes need an admin `Apply` transaction after `apply_delay`.
 - Closing the Settings (library `Close`) would stop new grants forever;
