@@ -8,14 +8,20 @@ Vite + React + TypeScript dApp for Ochre Grants. Three screens:
 
 ## Run it (one command)
 
+From the repo root:
+
 ```bash
 cp frontend/.env.example frontend/.env.local   # then edit: your own preprod provider key
-just -f frontend/Justfile dev                  # http://localhost:5173
+just app                                       # http://localhost:5173
 ```
+
+`just app` builds the contract blueprint (Aiken) and the off-chain client, then starts the dev server. Needs [Aiken](https://aiken-lang.org), Node 22+ and [just](https://just.systems). (`just -f frontend/Justfile dev` starts only the dev server, for when both are already built.)
 
 With no `.env.local`, the app starts in **mock mode** (demo data, nothing sent on chain, a "demo wallet" button).
 
-Set `VITE_API_MODE=live` for real preprod transactions. Use a CIP-30 wallet (Eternl, Lace, …) switched to **preprod**. The app refuses mainnet. Live mode reads the deployed script ids from `deployments/preprod.json` and uses the off-chain client (`off-chain/`, linked as `ochre-lattice-off-chain`); `just -f frontend/Justfile build` builds `off-chain/` first if needed.
+Set `VITE_API_MODE=live` for real preprod transactions. Use a CIP-30 wallet (Eternl, Lace, …) switched to **preprod**. The app refuses mainnet. Live mode reads the deployed script ids from `deployments/preprod.json` and uses the off-chain client (`off-chain/`, linked as `ochre-lattice-off-chain`).
+
+In a multi-address wallet, grants are found for every address the wallet reports. Employers should still paste the beneficiary's main receive address.
 
 ### Environment (`frontend/.env.local`, gitignored)
 

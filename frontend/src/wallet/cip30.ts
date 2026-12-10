@@ -17,6 +17,11 @@ export interface ConnectedWallet {
   address: string;
   /** Payment key hash of `address`. */
   keyHash: string;
+  /**
+   * Payment key hashes of every address the wallet reported (change + used),
+   * `keyHash` first. Multi-address wallets can receive a grant at any of them.
+   */
+  keyHashes: string[];
 }
 
 interface InjectedWallet {
@@ -60,11 +65,32 @@ export async function connectWallet(id: string): Promise<ConnectedWallet> {
   const address = toBech32(await api.getChangeAddress());
   const keyHash = paymentKeyHash(address);
   if (!keyHash) throw new Error("The wallet's change address has no key credential");
-  return { id, name: w.name ?? id, api, address, keyHash };
+  return { id, name: w.name ?? id, api, address, keyHash, keyHashes: await walletKeyHashes(api, keyHash) };
+}
+
+/** Change-address key first, then the keys of the wallet's used addresses (CIP-30 getUsedAddresses). */
+export async function walletKeyHashes(api: object, changeKeyHash: string): Promise<string[]> {
+  const out = [changeKeyHash];
+  const getUsed = (api as { getUsedAddresses?: () => Promise<string[]> }).getUsedAddresses;
+  if (typeof getUsed !== "function") return out;
+  try {
+    for (const hex of (await getUsed.call(api)) ?? []) {
+      let pkh: string | null = null;
+      try {
+        pkh = paymentKeyHash(toBech32(hex));
+      } catch {
+        /* skip addresses we cannot read */
+      }
+      if (pkh && !out.includes(pkh)) out.push(pkh);
+    }
+  } catch {
+    /* some wallets refuse; the change address is enough */
+  }
+  return out;
 }
 
 /** A fake wallet for mock mode, so the screens can be explored without an extension. */
 export function demoWallet(): ConnectedWallet {
   const keyHash = "d0e0" + "11".repeat(26);
-  return { id: "demo", name: "Demo wallet", api: null, address: addressFromKeyHash(keyHash), keyHash };
+  return { id: "demo", name: "Demo wallet", api: null, address: addressFromKeyHash(keyHash), keyHash, keyHashes: [keyHash] };
 }

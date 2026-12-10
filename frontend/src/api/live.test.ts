@@ -56,8 +56,7 @@ function fakeClient(over: Partial<ClientLike> = {}) {
     })),
     minRecoveryTime: vi.fn((end: number, now: number = Date.now()) => Math.max(end, now + 600_000) + MIN_RECOVERY_GAP_MS),
     createGrants: vi.fn(async () => ({ tx, receiptUnits: [RECEIPT], fee: 5_200_000n, seed: { txHash: "00", outputIndex: 0 } })),
-    listGrantsByReceipt: vi.fn(async () => [rawGrant()]),
-    listGrantsForBeneficiary: vi.fn(async () => [rawGrant()]),
+    listGrants: vi.fn(async () => [rawGrant()]),
     findGrant: vi.fn(async () => rawGrant("bb".repeat(32))),
     claim: vi.fn(async () => tx),
     ...over,
@@ -72,6 +71,7 @@ const wallet = (keyHash: string): ConnectedWallet => ({
   api: { getNetworkId: async () => 0, getChangeAddress: async () => "", getUtxos: async () => [], signTx: async () => "" },
   address: addressFromKeyHash(keyHash),
   keyHash,
+  keyHashes: [keyHash],
 });
 
 describe("mapping to/from the off-chain client", () => {
@@ -144,6 +144,20 @@ describe("live api over a fake client", () => {
     expect(raw.findGrant).toHaveBeenCalledOnce();
     expect(raw.claim.mock.calls[1][1].utxo.input.txHash).toBe("bb".repeat(32));
   });
+  it("lists by every wallet key (multi-address wallets), with one scan", async () => {
+    const { client, raw } = fakeClient();
+    const api = createLiveApiFromClient(client);
+    const other = "99".repeat(28);
+    expect(await api.listGrantsForBeneficiary(wallet(other))).toHaveLength(0);
+    const multi = { ...wallet(other), keyHashes: [other, BEN_KEY] };
+    expect(await api.listGrantsForBeneficiary(multi)).toHaveLength(1);
+    expect(await api.listGrantsByReceipt({ ...wallet(other), keyHashes: [other, EMP_KEY] })).toHaveLength(1);
+    expect(raw.listGrants).toHaveBeenCalledTimes(3);
+    expect(raw.listGrants.mock.calls[0][0]).toEqual({});
+    const [g] = await api.listGrantsForBeneficiary(multi);
+    await api.claim(multi, g); // beneficiary key is a non-change key of this wallet
+    expect(raw.claim).toHaveBeenCalledOnce();
+  });
   it("only the beneficiary may claim; gone grants explain themselves", async () => {
     const api = createLiveApiFromClient(fakeClient().client);
     const [g] = await api.listGrantsByReceipt(wallet(EMP_KEY));
@@ -154,5 +168,34 @@ describe("live api over a fake client", () => {
   it("turns CIP-30 errors into readable messages", () => {
     expect(walletError({ code: 2, info: "user declined sign tx" }).message).toMatch(/declined/);
     expect(walletError({ code: -1, info: "boom" }).message).toBe("boom");
+  });
+});
+
+describe("real OchreClient (only when the blueprint is bundled: run the root `just build` first)", async () => {
+  const lib = await import("ochre-lattice-off-chain");
+  it.skipIf(!lib.hasBundledBlueprint())("constructs with a deployment and drives the adapter", async () => {
+    const receipt = { lovelaceCap: 5_000_000, minRecoveryGapMs: lib.PREPROD_MIN_RECOVERY_GAP_MS };
+    const settings = { policyId: "aa".repeat(28), tokenName: "" };
+    const policyId = lib.grantReceiptScript({
+      vestingHash: lib.vestingScriptHash(),
+      settingsPolicyId: settings.policyId,
+      settingsTokenName: settings.tokenName,
+      ...receipt,
+    }).policyId;
+    const deployment = {
+      network: "preprod",
+      networkId: 0,
+      library: { aiken: "v0.2.0", meshjs: "0.2.0" },
+      vesting: { scriptHash: lib.vestingScriptHash(), address: "addr_test1wvesting" },
+      settings: { ...settings, address: "addr_test1wsettings", seed: { txHash: "00".repeat(32), outputIndex: 0 }, adminKeyHash: EMP_KEY, applyDelayMs: 86_400_000 },
+      receipt: { policyId, ...receipt },
+    } as OchreDeployment;
+    const provider = { fetchAddressUTxOs: async () => [] } as unknown as ConstructorParameters<typeof lib.OchreClient>[0]["provider"];
+    const client = new lib.OchreClient({ provider, network: "preprod", deployment });
+    const api = createLiveApiFromClient(client);
+    const end = Date.now() + 3_600_000;
+    expect(api.minRecoveryTime(end, Date.now())).toBeGreaterThanOrEqual(end + lib.PREPROD_MIN_RECOVERY_GAP_MS);
+    expect(await api.listGrantsForBeneficiary(wallet(BEN_KEY))).toEqual([]);
+    await expect(api.readFeeSettings()).rejects.toThrow(/Settings UTxO not found/);
   });
 });

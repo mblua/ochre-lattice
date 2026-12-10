@@ -90,7 +90,7 @@ export function walletError(e: unknown): Error {
 /** The subset of OchreClient the adapter uses (lets tests pass a fake). */
 export type ClientLike = Pick<
   OchreClient,
-  "readFeeSettings" | "minRecoveryTime" | "createGrants" | "listGrantsByReceipt" | "listGrantsForBeneficiary" | "findGrant" | "claim"
+  "readFeeSettings" | "minRecoveryTime" | "createGrants" | "listGrants" | "findGrant" | "claim"
 >;
 
 function cip30(wallet: ConnectedWallet) {
@@ -134,12 +134,18 @@ export function createLiveApiFromClient(client: ClientLike): OchreApi {
       }
     },
 
+    // One scan of the (shared) vesting address, then filter by every key the
+    // wallet holds: multi-address wallets may receive at a non-change address.
     async listGrantsByReceipt(wallet) {
-      return remember(await client.listGrantsByReceipt(cip30(wallet)));
+      cip30(wallet);
+      const all = await client.listGrants({});
+      return remember(all.filter((g) => g.datum.locker.kind === "key" && wallet.keyHashes.includes(g.datum.locker.hash)));
     },
 
     async listGrantsForBeneficiary(wallet) {
-      return remember(await client.listGrantsForBeneficiary(cip30(wallet)));
+      cip30(wallet);
+      const all = await client.listGrants({});
+      return remember(all.filter((g) => g.datum.beneficiary.kind === "key" && wallet.keyHashes.includes(g.datum.beneficiary.hash)));
     },
 
     async claim(wallet, grant) {
@@ -147,7 +153,9 @@ export function createLiveApiFromClient(client: ClientLike): OchreApi {
       let raw = seen.get(grant.receiptUnit);
       if (!raw || raw.utxo.input.txHash !== grant.utxo.txHash) raw = await client.findGrant(grant.receiptUnit);
       if (!raw) throw new Error("This grant is no longer on chain (fully claimed or recovered).");
-      if (raw.datum.beneficiary.hash !== wallet.keyHash) throw new Error("Only the beneficiary can claim this grant");
+      if (raw.datum.beneficiary.kind !== "key" || !wallet.keyHashes.includes(raw.datum.beneficiary.hash)) {
+        throw new Error("Only the beneficiary can claim this grant");
+      }
       try {
         const tx = await client.claim(api, raw);
         await tx.sign();

@@ -62,7 +62,7 @@ describe("mock api", () => {
 
     expect(await api.listGrantsByReceipt(employer)).toHaveLength(2);
 
-    const ben = { ...employer, id: "b", address: BEN, keyHash: BEN_KEY };
+    const ben = { ...employer, id: "b", address: BEN, keyHash: BEN_KEY, keyHashes: [BEN_KEY] };
     const mine = (await api.listGrantsForBeneficiary(ben)).filter((g) => g.lockerKeyHash === employer.keyHash);
     expect(mine).toHaveLength(2);
 
@@ -76,5 +76,17 @@ describe("mock api", () => {
   it("rejects too many grants", async () => {
     const api = createMockApi({ now: () => T, latencyMs: 0 });
     await expect(api.createGrants(demoWallet(), [grant(), grant(), grant(), grant()])).rejects.toThrow(/At most 3/);
+  });
+});
+
+describe("walletKeyHashes", () => {
+  it("puts the change key first, adds used-address keys, skips junk and duplicates", async () => {
+    const { walletKeyHashes } = await import("../wallet/cip30");
+    const A = "ab".repeat(28);
+    const B = "cd".repeat(28);
+    const api = { getUsedAddresses: async () => [addressFromKeyHash(A), addressFromKeyHash(B), "zz-not-an-address"] };
+    expect(await walletKeyHashes(api, A)).toEqual([A, B]);
+    expect(await walletKeyHashes({}, A)).toEqual([A]);
+    expect(await walletKeyHashes({ getUsedAddresses: async () => Promise.reject(new Error("no")) }, A)).toEqual([A]);
   });
 });
