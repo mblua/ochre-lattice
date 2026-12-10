@@ -100,7 +100,11 @@ function ReceiptGrants({ now }: { now: number }) {
                       <code title={g.receiptUnit}>{shorten(g.receiptUnit.slice(56), 8, 4)}</code>
                     </th>
                     <td>
-                      <code title={g.beneficiaryAddress}>{shorten(g.beneficiaryAddress, 12, 6)}</code>
+                      {g.beneficiaryAddress ? (
+                        <code title={g.beneficiaryAddress}>{shorten(g.beneficiaryAddress, 12, 6)}</code>
+                      ) : (
+                        <code title={`Payment key hash ${g.beneficiaryKeyHash}`}>key {shorten(g.beneficiaryKeyHash, 8, 4)}</code>
+                      )}
                     </td>
                     <td>
                       {g.assets.map((a) => (

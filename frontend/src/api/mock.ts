@@ -8,7 +8,7 @@ import { claimableNow, type GrantAsset } from "../lib/vesting";
 import { addressFromKeyHash } from "../wallet/address";
 import type { ConnectedWallet } from "../wallet/cip30";
 import { paymentKeyHash } from "../wallet/address";
-import { grantProblems, MIN_RECOVERY_GAP_MS } from "./validate";
+import { grantProblems, MIN_RECOVERY_GAP_MS, minRecoveryTime } from "./validate";
 import type { CreateGrantsResult, Grant, GrantInput, OchreApi } from "./types";
 import { MAX_GRANTS_PER_TX } from "./types";
 
@@ -87,6 +87,8 @@ export function createMockApi(opts: MockOptions = {}): OchreApi {
   return {
     mode: "mock",
 
+    minRecoveryTime,
+
     async readFeeSettings() {
       await sleep(latency / 3);
       return structuredClone(settings);
@@ -105,7 +107,7 @@ export function createMockApi(opts: MockOptions = {}): OchreApi {
       return {
         txHash,
         receiptUnits: created.map((g) => g.receiptUnit),
-        fee: computeFee(inputs.map((g) => g.adaLovelace), settings.current),
+        feeLovelace: computeFee(inputs.map((g) => g.adaLovelace), settings.current).total,
       };
     },
 

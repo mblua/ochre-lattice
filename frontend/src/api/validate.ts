@@ -8,10 +8,10 @@ const HEX = /^([0-9a-f]{2}){0,32}$/;
 export const MIN_RECOVERY_GAP_MS = 30 * 24 * 3_600_000;
 
 /**
- * Assumed validity window of the create tx (its upper bound is at most this far
- * from now). Placeholder until the on-chain API's `minRecoveryTime` is wired.
+ * Validity window of the create tx (off-chain GRANT_TX_TTL_MS). The live API
+ * uses the client's own `minRecoveryTime`; this copy serves the mock.
  */
-export const TX_WINDOW_MS = 15 * 60_000;
+export const TX_WINDOW_MS = 10 * 60_000;
 
 /**
  * Earliest allowed recovery time. On chain:
@@ -22,7 +22,11 @@ export function minRecoveryTime(endMs: number, nowMs: number): number {
 }
 
 /** Problems with one grant, as user-facing messages. Empty when valid. */
-export function grantProblems(g: GrantInput, nowMs: number = Date.now()): string[] {
+export function grantProblems(
+  g: GrantInput,
+  nowMs: number = Date.now(),
+  minRecovery: (endMs: number, nowMs: number) => number = minRecoveryTime,
+): string[] {
   const p: string[] = [];
   const addr = checkBeneficiaryAddress(g.beneficiaryAddress);
   if (addr) p.push(addr);
@@ -34,7 +38,7 @@ export function grantProblems(g: GrantInput, nowMs: number = Date.now()): string
   }
   if (g.adaLovelace === 0n && !g.token) p.push("Add some ADA or a token to the grant");
   if (!(g.startMs < g.endMs)) p.push("Vesting end must be after the start");
-  if (g.recoveryMs < minRecoveryTime(g.endMs, nowMs)) {
+  if (g.recoveryMs < minRecovery(g.endMs, nowMs)) {
     p.push("Recovery time must be at least 30 days after the vesting end (and after the transaction window)");
   }
   return p;

@@ -1,10 +1,10 @@
 import { useId, useMemo, useState } from "react";
 import { useApp } from "../AppContext";
 import { MAX_GRANTS_PER_TX, type CreateGrantsResult, type GrantInput } from "../api/types";
-import { grantProblems, minRecoveryTime } from "../api/validate";
+import { grantProblems } from "../api/validate";
 import { NeedWallet, TxLink } from "../components/common";
 import { useAsync } from "../hooks";
-import { computeFee, formatBps } from "../lib/fee";
+import { computeFee, formatBps, GRANT_MIN_LOVELACE } from "../lib/fee";
 import { datetimeLocalToMs, formatAda, formatTime, msToDatetimeLocal, parseAda, parseQuantity } from "../lib/format";
 
 interface Row {
@@ -21,7 +21,9 @@ interface Row {
 }
 
 let nextKey = 1;
-function newRow(): Row {
+type MinRecovery = (endMs: number, nowMs: number) => number;
+
+function newRow(minRecoveryTime: MinRecovery): Row {
   const now = Date.now();
   const start = now + 10 * 60_000;
   const end = start + 60 * 60_000;
@@ -40,7 +42,7 @@ function newRow(): Row {
 }
 
 /** Turn a form row into a GrantInput, collecting parse problems instead of throwing. */
-function toInput(r: Row): { input: GrantInput | null; problems: string[] } {
+function toInput(r: Row, minRecovery: MinRecovery): { input: GrantInput | null; problems: string[] } {
   const problems: string[] = [];
   const attempt = <T,>(f: () => T): T | null => {
     try {
@@ -61,7 +63,7 @@ function toInput(r: Row): { input: GrantInput | null; problems: string[] } {
   }
   if (ada === null || startMs === null || endMs === null || recoveryMs === null) return { input: null, problems };
   const input: GrantInput = { beneficiaryAddress: r.beneficiary.trim(), adaLovelace: ada, token, startMs, endMs, recoveryMs };
-  return { input, problems: [...problems, ...grantProblems(input)] };
+  return { input, problems: [...problems, ...grantProblems(input, Date.now(), minRecovery)] };
 }
 
 export function EmployerPage() {
@@ -82,19 +84,26 @@ export function EmployerPage() {
 function EmployerForm() {
   const { api, wallet } = useApp();
   const fees = useAsync(() => api.readFeeSettings(), [api]);
-  const [rows, setRows] = useState<Row[]>(() => [newRow()]);
+  const minRec = api.minRecoveryTime;
+  const [rows, setRows] = useState<Row[]>(() => [newRow(minRec)]);
   const [busy, setBusy] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [result, setResult] = useState<CreateGrantsResult | null>(null);
   const [showErrors, setShowErrors] = useState(false);
 
-  const parsed = useMemo(() => rows.map(toInput), [rows]);
+  const parsed = useMemo(() => rows.map((r) => toInput(r, minRec)), [rows, minRec]);
   const allValid = parsed.every((p) => p.input && p.problems.length === 0);
   const fee = useMemo(() => {
     if (!fees.data) return null;
     const totals = parsed.map((p) => p.input?.adaLovelace ?? 0n);
     return computeFee(totals, fees.data.current);
   }, [parsed, fees.data]);
+
+  // What actually gets locked: ADA below the floor is topped up; token-only grants hold the floor too.
+  const lockedLovelace = parsed.reduce((s, p) => {
+    const ada = p.input?.adaLovelace ?? 0n;
+    return s + (ada < GRANT_MIN_LOVELACE ? GRANT_MIN_LOVELACE : ada);
+  }, 0n);
 
   const update = (key: number, patch: Partial<Row>) => setRows((rs) => rs.map((r) => (r.key === key ? { ...r, ...patch } : r)));
 
@@ -108,7 +117,7 @@ function EmployerForm() {
     try {
       const res = await api.createGrants(wallet, parsed.map((p) => p.input!));
       setResult(res);
-      setRows([newRow()]);
+      setRows([newRow(minRec)]);
       setShowErrors(false);
     } catch (err) {
       setSubmitError(err instanceof Error ? err.message : String(err));
@@ -131,7 +140,7 @@ function EmployerForm() {
         />
       ))}
       {rows.length < MAX_GRANTS_PER_TX && (
-        <button type="button" className="btn btn-ghost" onClick={() => setRows((rs) => [...rs, newRow()])}>
+        <button type="button" className="btn btn-ghost" onClick={() => setRows((rs) => [...rs, newRow(minRec)])}>
           + Add another grant
         </button>
       )}
@@ -154,9 +163,12 @@ function EmployerForm() {
               <dt className="strong">Protocol fee</dt>
               <dd className="strong">{formatAda(fee.total)} ₳</dd>
               <dt>Total leaving your wallet</dt>
-              <dd>{formatAda(fee.total + fee.adaLocked)} ₳ + network fee + min-ADA for tokens</dd>
+              <dd>{formatAda(fee.total + lockedLovelace)} ₳ + network fee</dd>
             </dl>
-            <p className="muted small">Token amounts are not priced: token-only grants pay the flat fee.</p>
+            <p className="muted small">
+              Token amounts are not priced: token-only grants pay the flat fee. A grant locks at least {formatAda(GRANT_MIN_LOVELACE)} ₳ (the
+              minimum a UTxO needs); token-only grants also lock that minimum.
+            </p>
             {fees.data.next && fees.data.nextApplyMs !== null && (
               <p className="notice">
                 Fee change pending: {formatBps(fees.data.next.feeBps)} + {formatAda(fees.data.next.flatFeeLovelace)} ₳ per grant, can apply from{" "}
@@ -186,7 +198,7 @@ function EmployerForm() {
           <h3>Grants created</h3>
           <p>
             Transaction <TxLink hash={result.txHash} />. {result.receiptUnits.length} grant{result.receiptUnits.length > 1 ? "s" : ""} locked, each with its
-            receipt NFT. Protocol fee paid: {formatAda(result.fee.total)} ₳.
+            receipt NFT. Protocol fee paid: {formatAda(result.feeLovelace)} ₳.
           </p>
         </div>
       )}

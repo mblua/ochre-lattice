@@ -1,13 +1,23 @@
 /**
  * Live API: real preprod transactions through the connected CIP-30 wallet.
- * The provider (Blockfrost or Koios) reads the chain; the wallet signs.
- *
- * Status: the provider wiring is here; the grant calls are wired to the
- * on-chain team's browser-safe API when it lands (milestone M2).
+ * A thin adapter over `OchreClient` from the off-chain package
+ * (ochre-lattice-off-chain, browser-safe root export). The provider
+ * (Blockfrost or Koios) reads the chain; the wallet signs.
  */
 import { BlockfrostProvider, KoiosProvider } from "@meshsdk/core";
+import {
+  OchreClient,
+  type FeeSettingsView,
+  type Grant as ClientGrant,
+  type GrantInput as ClientGrantInput,
+  type OchreDeployment,
+} from "ochre-lattice-off-chain";
 import type { AppConfig } from "../config";
-import type { OchreApi } from "./types";
+import type { FeeSettings } from "../lib/fee";
+import type { ConnectedWallet } from "../wallet/cip30";
+import type { Grant, GrantInput, OchreApi } from "./types";
+import { MAX_GRANTS_PER_TX } from "./types";
+import { grantProblems } from "./validate";
 
 export function createProvider(cfg: AppConfig): BlockfrostProvider | KoiosProvider {
   if (cfg.provider === "blockfrost") {
@@ -17,18 +27,141 @@ export function createProvider(cfg: AppConfig): BlockfrostProvider | KoiosProvid
   return new KoiosProvider("preprod", cfg.koiosToken);
 }
 
-const notYet = (what: string) => () =>
-  Promise.reject(new Error(`${what} is not wired to the chain yet. Set VITE_API_MODE=mock to try the demo.`));
+// deployments/<network>.json is written by the on-chain deploy. Globbed so the
+// build still works before it exists (the live API then explains what is missing).
+const deployments = import.meta.glob<OchreDeployment>("../../../deployments/*.json", { eager: true, import: "default" });
 
-export function createLiveApi(cfg: AppConfig): OchreApi {
-  // Created eagerly so a bad key / provider setting shows up at start.
-  createProvider(cfg);
+export function findDeployment(network: string, files: Record<string, OchreDeployment> = deployments): OchreDeployment {
+  const entry = Object.entries(files).find(([path]) => path.endsWith(`/${network}.json`));
+  if (!entry) {
+    throw new Error(`deployments/${network}.json was not found. The contracts are not deployed to ${network} yet; use VITE_API_MODE=mock.`);
+  }
+  const d = entry[1];
+  if (d.network !== network || d.networkId !== 0) throw new Error(`deployments/${network}.json is for "${d.network}" (networkId ${d.networkId})`);
+  return d;
+}
+
+// ---------------------------------------------------------------- mapping
+
+export function toClientInput(g: GrantInput): ClientGrantInput {
+  const assets: ClientGrantInput["assets"] = [];
+  if (g.adaLovelace > 0n) assets.push({ unit: "lovelace", quantity: g.adaLovelace });
+  if (g.token) assets.push({ unit: g.token.policyId + g.token.assetName, quantity: g.token.quantity });
+  return { beneficiary: g.beneficiaryAddress, assets, startTime: g.startMs, endTime: g.endMs, recoveryTime: g.recoveryMs };
+}
+
+export function fromClientGrant(g: ClientGrant): Grant {
+  const { datum } = g;
+  return {
+    receiptUnit: g.receiptUnit,
+    utxo: { txHash: g.utxo.input.txHash, outputIndex: g.utxo.input.outputIndex },
+    beneficiaryKeyHash: datum.beneficiary.hash,
+    lockerKeyHash: datum.locker.hash,
+    assets: g.assets.map((a) =>
+      a.unit === "lovelace"
+        ? { policyId: "", assetName: "", total: a.total, locked: a.locked }
+        : { policyId: a.unit.slice(0, 56), assetName: a.unit.slice(56), total: a.total, locked: a.locked },
+    ),
+    startMs: datum.startTime,
+    endMs: datum.endTime,
+    recoveryMs: datum.recoveryTime,
+  };
+}
+
+export function fromFeeView(v: Pick<FeeSettingsView, "current" | "next" | "nextApplyMs">): FeeSettings {
+  return { current: v.current, next: v.next, nextApplyMs: v.nextApplyMs };
+}
+
+/** Make wallet errors readable (users decline, wallets throw objects). */
+export function walletError(e: unknown): Error {
+  if (e instanceof Error) return e;
+  if (e && typeof e === "object") {
+    const o = e as { info?: unknown; message?: unknown; code?: unknown };
+    if (o.code === 2 || o.code === -3 || /declin|reject|cancel/i.test(String(o.info ?? o.message ?? ""))) {
+      return new Error("You declined the signature in your wallet.");
+    }
+    return new Error(String(o.info ?? o.message ?? JSON.stringify(e)));
+  }
+  return new Error(String(e));
+}
+
+// ---------------------------------------------------------------- api
+
+/** The subset of OchreClient the adapter uses (lets tests pass a fake). */
+export type ClientLike = Pick<
+  OchreClient,
+  "readFeeSettings" | "minRecoveryTime" | "createGrants" | "listGrantsByReceipt" | "listGrantsForBeneficiary" | "findGrant" | "claim"
+>;
+
+function cip30(wallet: ConnectedWallet) {
+  if (!wallet.api) throw new Error("Connect a real wallet (the demo wallet only works in mock mode)");
+  return wallet.api;
+}
+
+export function createLiveApiFromClient(client: ClientLike): OchreApi {
+  /** Last raw grants seen, by receipt unit, so a claim uses the UTxO the user saw. */
+  const seen = new Map<string, ClientGrant>();
+  const remember = (gs: ClientGrant[]) => {
+    for (const g of gs) seen.set(g.receiptUnit, g);
+    return gs.map(fromClientGrant);
+  };
+
   return {
     mode: "live",
-    readFeeSettings: notYet("Reading fee settings"),
-    createGrants: notYet("Creating grants"),
-    listGrantsByReceipt: notYet("Listing grants"),
-    listGrantsForBeneficiary: notYet("Listing grants"),
-    claim: notYet("Claiming"),
+
+    minRecoveryTime: (endMs, nowMs) => client.minRecoveryTime(endMs, nowMs),
+
+    async readFeeSettings() {
+      return fromFeeView(await client.readFeeSettings());
+    },
+
+    async createGrants(wallet, inputs) {
+      if (inputs.length === 0) throw new Error("Add at least one grant");
+      if (inputs.length > MAX_GRANTS_PER_TX) throw new Error(`At most ${MAX_GRANTS_PER_TX} grants per transaction`);
+      const now = Date.now();
+      inputs.forEach((g, i) => {
+        const p = grantProblems(g, now, (e, n) => client.minRecoveryTime(e, n));
+        if (p.length) throw new Error(`Grant ${i + 1}: ${p.join("; ")}`);
+      });
+      const api = cip30(wallet);
+      try {
+        const { tx, receiptUnits, fee } = await client.createGrants(api, inputs.map(toClientInput), { nowMs: now });
+        await tx.sign();
+        await tx.submit();
+        return { txHash: tx.txHash, receiptUnits, feeLovelace: fee };
+      } catch (e) {
+        throw walletError(e);
+      }
+    },
+
+    async listGrantsByReceipt(wallet) {
+      return remember(await client.listGrantsByReceipt(cip30(wallet)));
+    },
+
+    async listGrantsForBeneficiary(wallet) {
+      return remember(await client.listGrantsForBeneficiary(cip30(wallet)));
+    },
+
+    async claim(wallet, grant) {
+      const api = cip30(wallet);
+      let raw = seen.get(grant.receiptUnit);
+      if (!raw || raw.utxo.input.txHash !== grant.utxo.txHash) raw = await client.findGrant(grant.receiptUnit);
+      if (!raw) throw new Error("This grant is no longer on chain (fully claimed or recovered).");
+      if (raw.datum.beneficiary.hash !== wallet.keyHash) throw new Error("Only the beneficiary can claim this grant");
+      try {
+        const tx = await client.claim(api, raw);
+        await tx.sign();
+        await tx.submit();
+        seen.delete(grant.receiptUnit); // the UTxO moved; re-list to see the continuation
+        return { txHash: tx.txHash };
+      } catch (e) {
+        throw walletError(e);
+      }
+    },
   };
+}
+
+export function createLiveApi(cfg: AppConfig): OchreApi {
+  const client = new OchreClient({ provider: createProvider(cfg), network: cfg.network, deployment: findDeployment(cfg.network) });
+  return createLiveApiFromClient(client);
 }
