@@ -1,8 +1,7 @@
-import { useState } from "react";
 import { useApp } from "../AppContext";
 import type { Grant } from "../api/types";
 import { amount, assetLabel, NeedWallet, Progress, TxLink } from "../components/common";
-import { useAsync, useNow } from "../hooks";
+import { useAsync, useNow, useTx } from "../hooks";
 import { formatTime, shorten } from "../lib/format";
 import { claimableNow, grantStatus, scheduleProgress, STATUS_LABEL, vestedNow } from "../lib/vesting";
 
@@ -36,27 +35,15 @@ function GrantList() {
 function GrantCard({ grant: g, onClaimed }: { grant: Grant; onClaimed: () => void }) {
   const { api, wallet } = useApp();
   const now = useNow(1000);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [lastTx, setLastTx] = useState<string | null>(null);
+  // Reload the list only once the claim is in a block, so it never shows the spent UTxO.
+  const tx = useTx(api.awaitConfirmation, onClaimed);
 
   const status = grantStatus(g, now);
   const claimable = g.assets.map((a) => claimableNow(a, g.startMs, g.endMs, now));
   const canClaim = claimable.some((c) => c > 0n);
 
-  async function claim() {
-    if (!wallet) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const { txHash } = await api.claim(wallet, g);
-      setLastTx(txHash);
-      onClaimed();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(false);
-    }
+  function claim() {
+    if (wallet && !tx.busy) void tx.run(() => api.claim(wallet, g));
   }
 
   return (
@@ -93,20 +80,21 @@ function GrantCard({ grant: g, onClaimed }: { grant: Grant; onClaimed: () => voi
         </tbody>
       </table>
       <div className="row">
-        <button type="button" className="btn btn-primary" disabled={!canClaim || busy} onClick={claim}>
-          {busy ? "Waiting for signature…" : "Claim vested amount"}
+        <button type="button" className="btn btn-primary" disabled={!canClaim || tx.busy} onClick={claim}>
+          {tx.phase === "signing" ? "Waiting for your wallet…" : tx.phase === "confirming" ? "Waiting for the block…" : "Claim vested amount"}
         </button>
         <span aria-live="polite">
-          {lastTx && (
+          {tx.txHash && (
             <>
-              Claimed in <TxLink hash={lastTx} />
+              {tx.phase === "confirmed" ? "Claimed in " : "Submitted "}
+              <TxLink hash={tx.txHash} />
             </>
           )}
         </span>
       </div>
-      {error && (
+      {tx.error && (
         <p className="error" role="alert">
-          {error}
+          {tx.error}
         </p>
       )}
     </article>

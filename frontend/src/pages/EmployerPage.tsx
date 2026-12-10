@@ -3,7 +3,7 @@ import { useApp } from "../AppContext";
 import { MAX_GRANTS_PER_TX, type CreateGrantsResult, type GrantInput } from "../api/types";
 import { grantProblems } from "../api/validate";
 import { NeedWallet, TxLink } from "../components/common";
-import { useAsync } from "../hooks";
+import { useAsync, useTx } from "../hooks";
 import { computeFee, formatBps, GRANT_MIN_LOVELACE } from "../lib/fee";
 import { datetimeLocalToMs, formatAda, formatTime, msToDatetimeLocal, parseAda, parseQuantity } from "../lib/format";
 
@@ -86,8 +86,7 @@ function EmployerForm() {
   const fees = useAsync(() => api.readFeeSettings(), [api]);
   const minRec = api.minRecoveryTime;
   const [rows, setRows] = useState<Row[]>(() => [newRow(minRec)]);
-  const [busy, setBusy] = useState(false);
-  const [submitError, setSubmitError] = useState<string | null>(null);
+  const tx = useTx(api.awaitConfirmation);
   const [result, setResult] = useState<CreateGrantsResult | null>(null);
   const [showErrors, setShowErrors] = useState(false);
 
@@ -110,20 +109,16 @@ function EmployerForm() {
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     setShowErrors(true);
-    setSubmitError(null);
+    if (!allValid || !wallet || tx.busy) return;
     setResult(null);
-    if (!allValid || !wallet) return;
-    setBusy(true);
-    try {
-      const res = await api.createGrants(wallet, parsed.map((p) => p.input!));
+    const inputs = parsed.map((p) => p.input!);
+    await tx.run(async () => {
+      const res = await api.createGrants(wallet, inputs);
       setResult(res);
       setRows([newRow(minRec)]);
       setShowErrors(false);
-    } catch (err) {
-      setSubmitError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
+      return res;
+    });
   }
 
   return (
@@ -184,20 +179,25 @@ function EmployerForm() {
           Fix the highlighted problems before signing.
         </p>
       )}
-      {submitError && (
+      {tx.error && !result && (
         <p className="error" role="alert">
-          {submitError}
+          {tx.error}
         </p>
       )}
-      <button type="submit" className="btn btn-primary" disabled={busy || !fees.data}>
-        {busy ? "Waiting for signature…" : `Sign & submit (${rows.length} grant${rows.length > 1 ? "s" : ""}, 1 transaction)`}
+      <button type="submit" className="btn btn-primary" disabled={tx.busy || !fees.data}>
+        {tx.phase === "signing"
+          ? "Waiting for your wallet…"
+          : tx.phase === "confirming"
+            ? "Waiting for the block…"
+            : `Sign & submit (${rows.length} grant${rows.length > 1 ? "s" : ""}, 1 transaction)`}
       </button>
 
       {result && (
-        <div className="card success" role="status">
-          <h3>Grants created</h3>
+        <div className={`card ${tx.phase === "failed" ? "invalid" : tx.phase === "confirmed" ? "success" : ""}`} role="status" aria-live="polite">
+          <h3>{tx.phase === "confirmed" ? "Grants created" : tx.phase === "failed" ? "Not confirmed yet" : "Submitted: waiting for the block…"}</h3>
+          {tx.phase === "failed" && tx.error && <p className="error">{tx.error}</p>}
           <p>
-            Transaction <TxLink hash={result.txHash} />. {result.receiptUnits.length} grant{result.receiptUnits.length > 1 ? "s" : ""} locked, each with its
+            Transaction <TxLink hash={result.txHash} />. {result.receiptUnits.length} grant{result.receiptUnits.length > 1 ? "s" : ""}, each with its
             receipt NFT. Protocol fee paid: {formatAda(result.feeLovelace)} ₳.
           </p>
         </div>

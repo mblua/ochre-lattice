@@ -5,7 +5,7 @@ import { computeFee } from "../lib/fee";
 import { addressFromKeyHash } from "../wallet/address";
 import { demoWallet, type ConnectedWallet } from "../wallet/cip30";
 import { createLiveApiFromClient, findDeployment, fromClientGrant, toClientInput, walletError, type ClientLike } from "./live";
-import type { GrantInput } from "./types";
+import { CONFIRM_TIMEOUT_MS, TxNotConfirmedError, type GrantInput } from "./types";
 import { MIN_RECOVERY_GAP_MS } from "./validate";
 
 const BEN_KEY = "ab".repeat(28);
@@ -46,7 +46,12 @@ const rawGrant = (txHash = "aa".repeat(32)): ClientGrant =>
   }) as unknown as ClientGrant;
 
 function fakeClient(over: Partial<ClientLike> = {}) {
-  const tx = { sign: vi.fn(async () => {}), submit: vi.fn(async () => "x"), txHash: "f0".repeat(32) };
+  const tx = {
+    sign: vi.fn(async () => {}),
+    submit: vi.fn(async () => "x"),
+    awaitInclusion: vi.fn(async (_o?: { timeoutMs?: number }) => ({ txHash: "f0".repeat(32) })),
+    txHash: "f0".repeat(32),
+  };
   const client = {
     readFeeSettings: vi.fn(async () => ({
       utxo: {},
@@ -164,6 +169,23 @@ describe("live api over a fake client", () => {
     await expect(api.claim(wallet(EMP_KEY), g)).rejects.toThrow(/Only the beneficiary/);
     const gone = createLiveApiFromClient(fakeClient({ findGrant: async () => undefined }).client);
     await expect(gone.claim(wallet(BEN_KEY), g)).rejects.toThrow(/no longer on chain/);
+  });
+  it("waits for the block for its own txs only, and explains timeouts and script failures", async () => {
+    const { client, tx } = fakeClient();
+    const api = createLiveApiFromClient(client);
+    await api.awaitConfirmation("ab".repeat(32)); // unknown tx: nothing to wait for
+    expect(tx.awaitInclusion).not.toHaveBeenCalled();
+    const { txHash } = await api.createGrants(wallet(EMP_KEY), [input()]);
+    await api.awaitConfirmation(txHash);
+    expect(tx.awaitInclusion).toHaveBeenCalledWith({ timeoutMs: CONFIRM_TIMEOUT_MS });
+    await api.awaitConfirmation(txHash); // confirmed txs are forgotten
+    expect(tx.awaitInclusion).toHaveBeenCalledOnce();
+
+    tx.awaitInclusion.mockRejectedValueOnce(Object.assign(new Error("t"), { code: "CONFIRM_TIMEOUT" }));
+    await api.createGrants(wallet(EMP_KEY), [input()]);
+    await expect(api.awaitConfirmation(txHash)).rejects.toBeInstanceOf(TxNotConfirmedError);
+    tx.awaitInclusion.mockRejectedValueOnce(Object.assign(new Error("s"), { code: "SCRIPT_FAILED" }));
+    await expect(api.awaitConfirmation(txHash)).rejects.toThrow(/collateral/);
   });
   it("turns CIP-30 errors into readable messages", () => {
     expect(walletError({ code: 2, info: "user declined sign tx" }).message).toMatch(/declined/);

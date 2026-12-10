@@ -43,3 +43,45 @@ export function useAsync<T>(load: (() => Promise<T>) | null, deps: unknown[]): A
   const reload = useCallback(() => setTick((t) => t + 1), []);
   return { data, error, loading, reload };
 }
+
+export type TxPhase = "idle" | "signing" | "confirming" | "confirmed" | "failed";
+
+/**
+ * Track one transaction from signature to block: `run` signs + submits via
+ * `send`, then waits for `confirm`. `onConfirmed` runs once it is in a block.
+ */
+export function useTx(confirm: (txHash: string) => Promise<void>, onConfirmed?: () => void) {
+  const [phase, setPhase] = useState<TxPhase>("idle");
+  const [txHash, setTxHash] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const run = useCallback(
+    async <T extends { txHash: string }>(send: () => Promise<T>): Promise<T | null> => {
+      setPhase("signing");
+      setError(null);
+      setTxHash(null);
+      let res: T;
+      try {
+        res = await send();
+      } catch (e) {
+        setPhase("failed");
+        setError(e instanceof Error ? e.message : String(e));
+        return null;
+      }
+      setTxHash(res.txHash);
+      setPhase("confirming");
+      try {
+        await confirm(res.txHash);
+        setPhase("confirmed");
+        onConfirmed?.();
+      } catch (e) {
+        setPhase("failed");
+        setError(e instanceof Error ? e.message : String(e));
+      }
+      return res;
+    },
+    [confirm, onConfirmed],
+  );
+
+  return { phase, txHash, error, run, busy: phase === "signing" || phase === "confirming" };
+}
