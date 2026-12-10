@@ -124,6 +124,11 @@ async function main() {
     if (validators.length === 0) {
       fail("../blueprint/plutus.json has no validators.");
     }
+    // The Ochre Grants scripts: our policy + the two library validators.
+    const titles = validators.map((v) => v.title);
+    for (const need of ["grant_receipt.mint", "linear_vesting.spend", "settings_typed.spend", "settings_typed.mint"]) {
+      if (!titles.some((t) => t.endsWith(need))) fail(`../blueprint/plutus.json has no ${need} validator.`);
+    }
     pass(`Blueprint loaded: ${validators.length} validator(s) ready to deploy against the devnet.`);
   } else {
     skip("No ../blueprint/plutus.json yet — build the on-chain component to deploy against the devnet.");

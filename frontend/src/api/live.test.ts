@@ -1,0 +1,223 @@
+/* eslint-disable @typescript-eslint/no-explicit-any */
+import { computeFee as clientComputeFee, type Grant as ClientGrant, type OchreDeployment } from "ochre-lattice-off-chain";
+import { describe, expect, it, vi } from "vitest";
+import { computeFee } from "../lib/fee";
+import { addressFromKeyHash } from "../wallet/address";
+import { demoWallet, type ConnectedWallet } from "../wallet/cip30";
+import { createLiveApiFromClient, findDeployment, fromClientGrant, toClientInput, walletError, type ClientLike } from "./live";
+import { CONFIRM_TIMEOUT_MS, TxNotConfirmedError, type GrantInput } from "./types";
+import { MIN_RECOVERY_GAP_MS } from "./validate";
+
+const BEN_KEY = "ab".repeat(28);
+const EMP_KEY = "cd".repeat(28);
+const POLICY = "ee".repeat(28);
+const TOKEN = "11".repeat(28);
+const RECEIPT = "77".repeat(28) + "99".repeat(32);
+
+const input = (over: Partial<GrantInput> = {}): GrantInput => {
+  const t = Date.now();
+  return {
+    beneficiaryAddress: addressFromKeyHash(BEN_KEY),
+    adaLovelace: 100_000_000n,
+    token: { policyId: TOKEN, assetName: "4f43", quantity: 500n },
+    startMs: t + 3_600_000,
+    endMs: t + 7_200_000,
+    recoveryMs: t + 7_200_000 + MIN_RECOVERY_GAP_MS + 3_600_000,
+    ...over,
+  };
+};
+
+const rawGrant = (txHash = "aa".repeat(32)): ClientGrant =>
+  ({
+    utxo: { input: { txHash, outputIndex: 1 }, output: { address: "addr_test1x", amount: [] } },
+    receiptUnit: RECEIPT,
+    datum: {
+      beneficiary: { kind: "key", hash: BEN_KEY },
+      locker: { kind: "key", hash: EMP_KEY },
+      vesting: [],
+      startTime: 1000,
+      endTime: 2000,
+      recoveryTime: 3000,
+    },
+    assets: [
+      { unit: "lovelace", total: 10n, locked: 6n, vested: 5n, claimable: 1n },
+      { unit: POLICY + "4f43", total: 4n, locked: 4n, vested: 2n, claimable: 2n },
+    ],
+  }) as unknown as ClientGrant;
+
+function fakeClient(over: Partial<ClientLike> = {}) {
+  const tx = {
+    sign: vi.fn(async () => {}),
+    submit: vi.fn(async () => "x"),
+    awaitInclusion: vi.fn(async (_o?: { timeoutMs?: number }) => ({ txHash: "f0".repeat(32) })),
+    txHash: "f0".repeat(32),
+  };
+  const client = {
+    readFeeSettings: vi.fn(async () => ({
+      utxo: {},
+      current: { feeBps: 20, flatFeeLovelace: 5_000_000n, treasury: "addr_test1t" },
+      next: null,
+      nextApplyMs: null,
+    })),
+    minRecoveryTime: vi.fn((end: number, now: number = Date.now()) => Math.max(end, now + 600_000) + MIN_RECOVERY_GAP_MS),
+    createGrants: vi.fn(async () => ({ tx, receiptUnits: [RECEIPT], fee: 5_200_000n, seed: { txHash: "00", outputIndex: 0 } })),
+    listGrants: vi.fn(async () => [rawGrant()]),
+    findGrant: vi.fn(async () => rawGrant("bb".repeat(32))),
+    claim: vi.fn(async () => tx),
+    ...over,
+  };
+  type AnyMock = ReturnType<typeof vi.fn<(...args: any[]) => any>>;
+  return { client: client as unknown as ClientLike, raw: client as unknown as Record<keyof ClientLike, AnyMock>, tx };
+}
+
+const wallet = (keyHash: string): ConnectedWallet => ({
+  id: "eternl",
+  name: "Eternl",
+  api: { getNetworkId: async () => 0, getChangeAddress: async () => "", getUtxos: async () => [], signTx: async () => "" },
+  address: addressFromKeyHash(keyHash),
+  keyHash,
+  keyHashes: [keyHash],
+});
+
+describe("mapping to/from the off-chain client", () => {
+  it("maps a form grant to client assets (ADA + token unit)", () => {
+    const c = toClientInput(input());
+    expect(c.assets).toEqual([
+      { unit: "lovelace", quantity: 100_000_000n },
+      { unit: TOKEN + "4f43", quantity: 500n },
+    ]);
+    expect(toClientInput(input({ adaLovelace: 0n })).assets).toHaveLength(1);
+  });
+  it("maps a client grant to the UI grant", () => {
+    const g = fromClientGrant(rawGrant());
+    expect(g).toMatchObject({ receiptUnit: RECEIPT, beneficiaryKeyHash: BEN_KEY, lockerKeyHash: EMP_KEY, startMs: 1000, endMs: 2000, recoveryMs: 3000 });
+    expect(g.utxo).toEqual({ txHash: "aa".repeat(32), outputIndex: 1 });
+    expect(g.assets).toEqual([
+      { policyId: "", assetName: "", total: 10n, locked: 6n },
+      { policyId: POLICY, assetName: "4f43", total: 4n, locked: 4n },
+    ]);
+    expect(g.beneficiaryAddress).toBeUndefined();
+  });
+  it("our fee math equals the off-chain computeFee", () => {
+    const cfg = { feeBps: 20, flatFeeLovelace: 5_000_000n, treasury: "t" };
+    for (const totals of [[100_000_000n], [2499n, 2499n, 2499n], [0n], [1n, 7_777_777n]]) {
+      expect(computeFee(totals, cfg).total).toBe(clientComputeFee(cfg, totals));
+    }
+  });
+});
+
+describe("findDeployment", () => {
+  const d = { network: "preprod", networkId: 0 } as OchreDeployment;
+  it("finds deployments/preprod.json", () => {
+    expect(findDeployment("preprod", { "../../../deployments/preprod.json": d })).toBe(d);
+  });
+  it("explains a missing or wrong file", () => {
+    expect(() => findDeployment("preprod", {})).toThrow(/not deployed to preprod yet/);
+    expect(() => findDeployment("preprod", { "../x/preprod.json": { ...d, networkId: 1 } as OchreDeployment })).toThrow(/networkId 1/);
+  });
+});
+
+describe("live api over a fake client", () => {
+  it("creates grants: validates, signs, submits, returns hash + receipts + fee", async () => {
+    const { client, raw, tx } = fakeClient();
+    const api = createLiveApiFromClient(client);
+    const res = await api.createGrants(wallet(EMP_KEY), [input()]);
+    expect(res).toEqual({ txHash: tx.txHash, receiptUnits: [RECEIPT], feeLovelace: 5_200_000n });
+    expect(tx.sign).toHaveBeenCalledOnce();
+    expect(tx.submit).toHaveBeenCalledOnce();
+    expect(raw.createGrants.mock.calls[0][1][0].beneficiary).toBe(addressFromKeyHash(BEN_KEY));
+  });
+  it("rejects a recovery time below the client's minimum before building", async () => {
+    const { client, raw } = fakeClient();
+    const api = createLiveApiFromClient(client);
+    const g = input();
+    await expect(api.createGrants(wallet(EMP_KEY), [{ ...g, recoveryMs: g.endMs + 1000 }])).rejects.toThrow(/30 days/);
+    expect(raw.createGrants).not.toHaveBeenCalled();
+  });
+  it("refuses the demo wallet", async () => {
+    const api = createLiveApiFromClient(fakeClient().client);
+    await expect(api.listGrantsForBeneficiary(demoWallet())).rejects.toThrow(/demo wallet/);
+  });
+  it("claims with the grant seen in the list; re-finds it when the UTxO moved", async () => {
+    const { client, raw } = fakeClient();
+    const api = createLiveApiFromClient(client);
+    const [g] = await api.listGrantsForBeneficiary(wallet(BEN_KEY));
+    await api.claim(wallet(BEN_KEY), g);
+    expect(raw.claim.mock.calls[0][1].utxo.input.txHash).toBe("aa".repeat(32));
+    expect(raw.findGrant).not.toHaveBeenCalled();
+    await api.claim(wallet(BEN_KEY), g); // cache dropped after a claim
+    expect(raw.findGrant).toHaveBeenCalledOnce();
+    expect(raw.claim.mock.calls[1][1].utxo.input.txHash).toBe("bb".repeat(32));
+  });
+  it("lists by every wallet key (multi-address wallets), with one scan", async () => {
+    const { client, raw } = fakeClient();
+    const api = createLiveApiFromClient(client);
+    const other = "99".repeat(28);
+    expect(await api.listGrantsForBeneficiary(wallet(other))).toHaveLength(0);
+    const multi = { ...wallet(other), keyHashes: [other, BEN_KEY] };
+    expect(await api.listGrantsForBeneficiary(multi)).toHaveLength(1);
+    expect(await api.listGrantsByReceipt({ ...wallet(other), keyHashes: [other, EMP_KEY] })).toHaveLength(1);
+    expect(raw.listGrants).toHaveBeenCalledTimes(3);
+    expect(raw.listGrants.mock.calls[0][0]).toEqual({});
+    const [g] = await api.listGrantsForBeneficiary(multi);
+    await api.claim(multi, g); // beneficiary key is a non-change key of this wallet
+    expect(raw.claim).toHaveBeenCalledOnce();
+  });
+  it("only the beneficiary may claim; gone grants explain themselves", async () => {
+    const api = createLiveApiFromClient(fakeClient().client);
+    const [g] = await api.listGrantsByReceipt(wallet(EMP_KEY));
+    await expect(api.claim(wallet(EMP_KEY), g)).rejects.toThrow(/Only the beneficiary/);
+    const gone = createLiveApiFromClient(fakeClient({ findGrant: async () => undefined }).client);
+    await expect(gone.claim(wallet(BEN_KEY), g)).rejects.toThrow(/no longer on chain/);
+  });
+  it("waits for the block for its own txs only, and explains timeouts and script failures", async () => {
+    const { client, tx } = fakeClient();
+    const api = createLiveApiFromClient(client);
+    await api.awaitConfirmation("ab".repeat(32)); // unknown tx: nothing to wait for
+    expect(tx.awaitInclusion).not.toHaveBeenCalled();
+    const { txHash } = await api.createGrants(wallet(EMP_KEY), [input()]);
+    await api.awaitConfirmation(txHash);
+    expect(tx.awaitInclusion).toHaveBeenCalledWith({ timeoutMs: CONFIRM_TIMEOUT_MS });
+    await api.awaitConfirmation(txHash); // confirmed txs are forgotten
+    expect(tx.awaitInclusion).toHaveBeenCalledOnce();
+
+    tx.awaitInclusion.mockRejectedValueOnce(Object.assign(new Error("t"), { code: "CONFIRM_TIMEOUT" }));
+    await api.createGrants(wallet(EMP_KEY), [input()]);
+    await expect(api.awaitConfirmation(txHash)).rejects.toBeInstanceOf(TxNotConfirmedError);
+    tx.awaitInclusion.mockRejectedValueOnce(Object.assign(new Error("s"), { code: "SCRIPT_FAILED" }));
+    await expect(api.awaitConfirmation(txHash)).rejects.toThrow(/collateral/);
+  });
+  it("turns CIP-30 errors into readable messages", () => {
+    expect(walletError({ code: 2, info: "user declined sign tx" }).message).toMatch(/declined/);
+    expect(walletError({ code: -1, info: "boom" }).message).toBe("boom");
+  });
+});
+
+describe("real OchreClient (only when the blueprint is bundled: run the root `just build` first)", async () => {
+  const lib = await import("ochre-lattice-off-chain");
+  it.skipIf(!lib.hasBundledBlueprint())("constructs with a deployment and drives the adapter", async () => {
+    const receipt = { lovelaceCap: 5_000_000, minRecoveryGapMs: lib.PREPROD_MIN_RECOVERY_GAP_MS };
+    const settings = { policyId: "aa".repeat(28), tokenName: "" };
+    const policyId = lib.grantReceiptScript({
+      vestingHash: lib.vestingScriptHash(),
+      settingsPolicyId: settings.policyId,
+      settingsTokenName: settings.tokenName,
+      ...receipt,
+    }).policyId;
+    const deployment = {
+      network: "preprod",
+      networkId: 0,
+      library: { aiken: "v0.2.0", meshjs: "0.2.0" },
+      vesting: { scriptHash: lib.vestingScriptHash(), address: "addr_test1wvesting" },
+      settings: { ...settings, address: "addr_test1wsettings", seed: { txHash: "00".repeat(32), outputIndex: 0 }, adminKeyHash: EMP_KEY, applyDelayMs: 86_400_000 },
+      receipt: { policyId, ...receipt },
+    } as OchreDeployment;
+    const provider = { fetchAddressUTxOs: async () => [] } as unknown as ConstructorParameters<typeof lib.OchreClient>[0]["provider"];
+    const client = new lib.OchreClient({ provider, network: "preprod", deployment });
+    const api = createLiveApiFromClient(client);
+    const end = Date.now() + 3_600_000;
+    expect(api.minRecoveryTime(end, Date.now())).toBeGreaterThanOrEqual(end + lib.PREPROD_MIN_RECOVERY_GAP_MS);
+    expect(await api.listGrantsForBeneficiary(wallet(BEN_KEY))).toEqual([]);
+    await expect(api.readFeeSettings()).rejects.toThrow(/Settings UTxO not found/);
+  });
+});

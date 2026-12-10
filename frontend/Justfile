@@ -1,0 +1,30 @@
+# Frontend component (Vite + React + MeshJS) — Ochre Grants dApp
+# Part of ochre-lattice. Preprod only.
+#
+#   just -f frontend/Justfile dev     # run the app at http://localhost:5173
+#
+# Config comes from frontend/.env.local (gitignored). Copy .env.example first;
+# with no .env.local the app starts in mock mode (demo data, nothing on chain).
+
+# Install dependencies only when needed (node_modules missing or package.json newer).
+# The live API uses the off-chain client (file:../off-chain), so build it first
+# when its dist/ is missing.
+_install:
+    @if [ ! -d ../off-chain/dist ]; then just -f ../off-chain/Justfile build; fi
+    @if [ ! -d node_modules ] || [ package.json -nt node_modules ]; then npm install --no-fund --no-audit --loglevel=error; fi
+
+# Type-check and build the static site into dist/.
+build: _install
+    @npm run --silent build
+
+# Unit tests (fee math, vesting math, validation, mock API, config).
+test: _install
+    @npm run --silent test
+
+# Dev server against preprod (or mock data, see VITE_API_MODE in .env.local).
+dev: _install
+    @if [ ! -f .env.local ]; then echo "No frontend/.env.local: starting in mock mode. See frontend/.env.example."; fi
+    npm run dev
+
+clean:
+    @rm -rf node_modules dist

@@ -57,7 +57,8 @@ async function main(argv: string[]): Promise<void> {
   if (cmd === "deploy") {
     if (loadDeployment(net)) throw new Error(`deployments/${net}.json exists; refusing to launch a second instance`);
     const treasury = need(process.env.TREASURY_ADDRESS?.trim() || undefined, "TREASURY_ADDRESS");
-    const applyDelayMs = Number(process.env.APPLY_DELAY_MS ?? (net === "devnet" ? 20_000 : 3_600_000));
+    // 1 day on public networks: customers see a price change 24 h ahead.
+    const applyDelayMs = Number(process.env.APPLY_DELAY_MS?.trim() || (net === "devnet" ? 20_000 : 86_400_000));
     if (!(applyDelayMs > 0)) throw new Error("APPLY_DELAY_MS must be > 0");
     assertSafeReceiptParams(LAUNCH_DEFAULTS);
     const provider = createProvider(env.provider);

@@ -75,14 +75,42 @@ async function send(tx: { sign(): Promise<unknown>; submit(): Promise<unknown>; 
   return tx.txHash;
 }
 
+/**
+ * Fund `address` from the Yaci faucet (amount in ADA). The faucet sometimes
+ * answers HTTP 500 "Topup failed" right after the devnet starts, so retry
+ * with backoff; then wait until the funds are actually indexed at the address.
+ */
+async function topup(provider: YaciProvider, address: string, ada: string, tries = 8): Promise<void> {
+  for (let i = 1; ; i++) {
+    try {
+      await provider.addressTopup(address, ada);
+      return;
+    } catch (e) {
+      if (i >= tries) throw new Error(`faucet topup of ${ada} ADA failed ${tries} times: ${(e as Error)?.message ?? e}`);
+      await wait(3_000 * i);
+    }
+  }
+}
+
+const lovelaceAt = async (provider: YaciProvider, address: string) =>
+  (await provider.fetchAddressUTxOs(address)).reduce(
+    (s, u) => s + BigInt(u.output.amount.find((a) => a.unit === "lovelace")?.quantity ?? "0"),
+    0n,
+  );
+
 async function newWallet(provider: YaciProvider, ada: string[]): Promise<{ wallet: MeshWallet; address: string }> {
   const brewed = MeshWallet.brew();
   const words = Array.isArray(brewed) ? brewed : String(brewed).split(" ");
   const wallet = new MeshWallet({ networkId: 0, fetcher: provider, submitter: provider, key: { type: "mnemonic", words } });
   await wallet.init();
   const address = await wallet.getChangeAddress();
-  for (const a of ada) await provider.addressTopup(address, a); // ADA, not lovelace
-  await poll(() => provider.fetchAddressUTxOs(address), (u) => u.length >= ada.length);
+  // One UTxO per topup (a small one serves as collateral); wait for each to land.
+  let expected = 0n;
+  for (const a of ada) {
+    await topup(provider, address, a);
+    expected += BigInt(a) * 1_000_000n;
+    await poll(() => lovelaceAt(provider, address), (l) => l >= expected);
+  }
   return { wallet, address };
 }
 
