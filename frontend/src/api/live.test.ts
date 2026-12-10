@@ -170,3 +170,32 @@ describe("live api over a fake client", () => {
     expect(walletError({ code: -1, info: "boom" }).message).toBe("boom");
   });
 });
+
+describe("real OchreClient (only when the blueprint is bundled: run the root `just build` first)", async () => {
+  const lib = await import("ochre-lattice-off-chain");
+  it.skipIf(!lib.hasBundledBlueprint())("constructs with a deployment and drives the adapter", async () => {
+    const receipt = { lovelaceCap: 5_000_000, minRecoveryGapMs: lib.PREPROD_MIN_RECOVERY_GAP_MS };
+    const settings = { policyId: "aa".repeat(28), tokenName: "" };
+    const policyId = lib.grantReceiptScript({
+      vestingHash: lib.vestingScriptHash(),
+      settingsPolicyId: settings.policyId,
+      settingsTokenName: settings.tokenName,
+      ...receipt,
+    }).policyId;
+    const deployment = {
+      network: "preprod",
+      networkId: 0,
+      library: { aiken: "v0.2.0", meshjs: "0.2.0" },
+      vesting: { scriptHash: lib.vestingScriptHash(), address: "addr_test1wvesting" },
+      settings: { ...settings, address: "addr_test1wsettings", seed: { txHash: "00".repeat(32), outputIndex: 0 }, adminKeyHash: EMP_KEY, applyDelayMs: 86_400_000 },
+      receipt: { policyId, ...receipt },
+    } as OchreDeployment;
+    const provider = { fetchAddressUTxOs: async () => [] } as unknown as ConstructorParameters<typeof lib.OchreClient>[0]["provider"];
+    const client = new lib.OchreClient({ provider, network: "preprod", deployment });
+    const api = createLiveApiFromClient(client);
+    const end = Date.now() + 3_600_000;
+    expect(api.minRecoveryTime(end, Date.now())).toBeGreaterThanOrEqual(end + lib.PREPROD_MIN_RECOVERY_GAP_MS);
+    expect(await api.listGrantsForBeneficiary(wallet(BEN_KEY))).toEqual([]);
+    await expect(api.readFeeSettings()).rejects.toThrow(/Settings UTxO not found/);
+  });
+});
