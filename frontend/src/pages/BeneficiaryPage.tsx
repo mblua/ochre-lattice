@@ -56,6 +56,16 @@ function GrantCard({ grant: g, onClaimed }: { grant: Grant; onClaimed: () => voi
         {formatTime(g.startMs)} → {formatTime(g.endMs)}
       </p>
       <Progress value={scheduleProgress(g.startMs, g.endMs, now)} label="Vesting schedule progress" />
+      {status === "not-started" && <p className="muted small">Vesting starts {formatTime(g.startMs)}. Nothing can be claimed before then.</p>}
+      {status === "fully-vested" && (
+        <p className="notice">
+          Vesting has ended: everything left is yours to claim. From {formatTime(g.recoveryMs)} the employer may take back what you have not
+          claimed.
+        </p>
+      )}
+      {status === "recoverable" && (
+        <p className="notice">The recovery time has passed: the employer can now take back what is left. Claim it soon.</p>
+      )}
       <table className="table">
         <caption className="sr-only">Amounts per asset</caption>
         <thead>
