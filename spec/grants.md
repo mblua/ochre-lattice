@@ -12,7 +12,8 @@ v0.2.0 (preview, **not audited**):
 - **Settings** (`settings_typed`, used as-is): holds the fee config. Changes
   wait `apply_delay`. Spec: `docs/settings/spec.md`.
 - **`grant_receipt`** (ours): the minting policy below. It checks every lock
-  on-chain (the library does not check locks) and enforces the fee.
+  on-chain (the library does not check locks) and checks the fee for every
+  grant it issues.
 
 ## Actors
 
@@ -109,6 +110,9 @@ run there.
   frontend lists only those. The fee applies to Ochre grants, not to every
   lock at that address.
 - The percentage fee counts ada only; token-only grants pay the flat fee.
+- Listing grants scans the whole shared vesting address (all library users),
+  then keeps receipt-backed UTxOs. Fine for the demo; a real indexer would
+  query by receipt policy instead.
 - After `recovery_time` the employer can take everything left, vested or
   not (library `Cancel`). Beneficiaries should claim before then.
 - A script beneficiary needs a registered stake credential to claim.
