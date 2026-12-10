@@ -1,0 +1,277 @@
+import { useId, useMemo, useState } from "react";
+import { useApp } from "../AppContext";
+import { MAX_GRANTS_PER_TX, type CreateGrantsResult, type GrantInput } from "../api/types";
+import { grantProblems, minRecoveryTime } from "../api/validate";
+import { NeedWallet, TxLink } from "../components/common";
+import { useAsync } from "../hooks";
+import { computeFee, formatBps } from "../lib/fee";
+import { datetimeLocalToMs, formatAda, formatTime, msToDatetimeLocal, parseAda, parseQuantity } from "../lib/format";
+
+interface Row {
+  key: number;
+  beneficiary: string;
+  ada: string;
+  withToken: boolean;
+  policyId: string;
+  assetName: string;
+  quantity: string;
+  start: string;
+  end: string;
+  recovery: string;
+}
+
+let nextKey = 1;
+function newRow(): Row {
+  const now = Date.now();
+  const start = now + 10 * 60_000;
+  const end = start + 60 * 60_000;
+  return {
+    key: nextKey++,
+    beneficiary: "",
+    ada: "100",
+    withToken: false,
+    policyId: "",
+    assetName: "",
+    quantity: "",
+    start: msToDatetimeLocal(start),
+    end: msToDatetimeLocal(end),
+    recovery: msToDatetimeLocal(minRecoveryTime(end, now) + 24 * 3_600_000),
+  };
+}
+
+/** Turn a form row into a GrantInput, collecting parse problems instead of throwing. */
+function toInput(r: Row): { input: GrantInput | null; problems: string[] } {
+  const problems: string[] = [];
+  const attempt = <T,>(f: () => T): T | null => {
+    try {
+      return f();
+    } catch (e) {
+      problems.push(e instanceof Error ? e.message : String(e));
+      return null;
+    }
+  };
+  const ada = attempt(() => parseAda(r.ada || "0"));
+  const startMs = attempt(() => datetimeLocalToMs(r.start));
+  const endMs = attempt(() => datetimeLocalToMs(r.end));
+  const recoveryMs = attempt(() => datetimeLocalToMs(r.recovery));
+  let token: GrantInput["token"] = null;
+  if (r.withToken) {
+    const q = attempt(() => parseQuantity(r.quantity));
+    if (q !== null) token = { policyId: r.policyId.trim().toLowerCase(), assetName: r.assetName.trim().toLowerCase(), quantity: q };
+  }
+  if (ada === null || startMs === null || endMs === null || recoveryMs === null) return { input: null, problems };
+  const input: GrantInput = { beneficiaryAddress: r.beneficiary.trim(), adaLovelace: ada, token, startMs, endMs, recoveryMs };
+  return { input, problems: [...problems, ...grantProblems(input)] };
+}
+
+export function EmployerPage() {
+  return (
+    <section aria-labelledby="employer-h">
+      <h2 id="employer-h">Create grants</h2>
+      <p className="lead">
+        Lock ADA (and optionally a token) for up to {MAX_GRANTS_PER_TX} people in one transaction. Each grant carries an Ochre receipt NFT
+        that proves it was created and paid for here.
+      </p>
+      <NeedWallet>
+        <EmployerForm />
+      </NeedWallet>
+    </section>
+  );
+}
+
+function EmployerForm() {
+  const { api, wallet } = useApp();
+  const fees = useAsync(() => api.readFeeSettings(), [api]);
+  const [rows, setRows] = useState<Row[]>(() => [newRow()]);
+  const [busy, setBusy] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [result, setResult] = useState<CreateGrantsResult | null>(null);
+  const [showErrors, setShowErrors] = useState(false);
+
+  const parsed = useMemo(() => rows.map(toInput), [rows]);
+  const allValid = parsed.every((p) => p.input && p.problems.length === 0);
+  const fee = useMemo(() => {
+    if (!fees.data) return null;
+    const totals = parsed.map((p) => p.input?.adaLovelace ?? 0n);
+    return computeFee(totals, fees.data.current);
+  }, [parsed, fees.data]);
+
+  const update = (key: number, patch: Partial<Row>) => setRows((rs) => rs.map((r) => (r.key === key ? { ...r, ...patch } : r)));
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    setShowErrors(true);
+    setSubmitError(null);
+    setResult(null);
+    if (!allValid || !wallet) return;
+    setBusy(true);
+    try {
+      const res = await api.createGrants(wallet, parsed.map((p) => p.input!));
+      setResult(res);
+      setRows([newRow()]);
+      setShowErrors(false);
+    } catch (err) {
+      setSubmitError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <form onSubmit={submit} noValidate>
+      {rows.map((r, i) => (
+        <GrantRow
+          key={r.key}
+          index={i}
+          row={r}
+          problems={showErrors ? parsed[i].problems : []}
+          canRemove={rows.length > 1}
+          onChange={(patch) => update(r.key, patch)}
+          onRemove={() => setRows((rs) => rs.filter((x) => x.key !== r.key))}
+        />
+      ))}
+      {rows.length < MAX_GRANTS_PER_TX && (
+        <button type="button" className="btn btn-ghost" onClick={() => setRows((rs) => [...rs, newRow()])}>
+          + Add another grant
+        </button>
+      )}
+
+      <div className="card fee" aria-live="polite">
+        <h3>Fee</h3>
+        {fees.loading && <p className="muted">Loading fee settings…</p>}
+        {fees.error && <p className="error">Could not load fee settings: {fees.error}</p>}
+        {fees.data && fee && (
+          <>
+            <dl className="kv">
+              <dt>
+                Flat fee ({formatAda(fees.data.current.flatFeeLovelace)} ₳ × {fee.grants})
+              </dt>
+              <dd>{formatAda(fee.flatPart)} ₳</dd>
+              <dt>
+                {formatBps(fees.data.current.feeBps)} of {formatAda(fee.adaLocked)} ₳ locked
+              </dt>
+              <dd>{formatAda(fee.percentPart)} ₳</dd>
+              <dt className="strong">Protocol fee</dt>
+              <dd className="strong">{formatAda(fee.total)} ₳</dd>
+              <dt>Total leaving your wallet</dt>
+              <dd>{formatAda(fee.total + fee.adaLocked)} ₳ + network fee + min-ADA for tokens</dd>
+            </dl>
+            <p className="muted small">Token amounts are not priced: token-only grants pay the flat fee.</p>
+            {fees.data.next && fees.data.nextApplyMs !== null && (
+              <p className="notice">
+                Fee change pending: {formatBps(fees.data.next.feeBps)} + {formatAda(fees.data.next.flatFeeLovelace)} ₳ per grant, can apply from{" "}
+                {formatTime(fees.data.nextApplyMs)}. Until it is applied on chain, the current fee is charged.
+              </p>
+            )}
+          </>
+        )}
+      </div>
+
+      {showErrors && !allValid && (
+        <p className="error" role="alert">
+          Fix the highlighted problems before signing.
+        </p>
+      )}
+      {submitError && (
+        <p className="error" role="alert">
+          {submitError}
+        </p>
+      )}
+      <button type="submit" className="btn btn-primary" disabled={busy || !fees.data}>
+        {busy ? "Waiting for signature…" : `Sign & submit (${rows.length} grant${rows.length > 1 ? "s" : ""}, 1 transaction)`}
+      </button>
+
+      {result && (
+        <div className="card success" role="status">
+          <h3>Grants created</h3>
+          <p>
+            Transaction <TxLink hash={result.txHash} />. {result.receiptUnits.length} grant{result.receiptUnits.length > 1 ? "s" : ""} locked, each with its
+            receipt NFT. Protocol fee paid: {formatAda(result.fee.total)} ₳.
+          </p>
+        </div>
+      )}
+    </form>
+  );
+}
+
+function GrantRow(props: {
+  index: number;
+  row: Row;
+  problems: string[];
+  canRemove: boolean;
+  onChange: (p: Partial<Row>) => void;
+  onRemove: () => void;
+}) {
+  const { index, row, problems, canRemove, onChange, onRemove } = props;
+  const id = useId();
+  const errId = `${id}-err`;
+  const invalid = problems.length > 0;
+  const field = (name: string) => `${id}-${name}`;
+  return (
+    <fieldset className={`card grant-row${invalid ? " invalid" : ""}`} aria-describedby={invalid ? errId : undefined}>
+      <legend>Grant {index + 1}</legend>
+      <div className="grid">
+        <label className="span-2" htmlFor={field("ben")}>
+          Beneficiary address (preprod)
+          <input
+            id={field("ben")}
+            value={row.beneficiary}
+            onChange={(e) => onChange({ beneficiary: e.target.value })}
+            placeholder="addr_test1…"
+            autoComplete="off"
+            spellCheck={false}
+          />
+        </label>
+        <label htmlFor={field("ada")}>
+          ADA amount
+          <input id={field("ada")} inputMode="decimal" value={row.ada} onChange={(e) => onChange({ ada: e.target.value })} />
+        </label>
+        <label className="check" htmlFor={field("tok")}>
+          <input id={field("tok")} type="checkbox" checked={row.withToken} onChange={(e) => onChange({ withToken: e.target.checked })} />
+          Add a token
+        </label>
+        {row.withToken && (
+          <>
+            <label className="span-2" htmlFor={field("pid")}>
+              Token policy id
+              <input id={field("pid")} value={row.policyId} onChange={(e) => onChange({ policyId: e.target.value })} spellCheck={false} />
+            </label>
+            <label htmlFor={field("an")}>
+              Asset name (hex)
+              <input id={field("an")} value={row.assetName} onChange={(e) => onChange({ assetName: e.target.value })} spellCheck={false} />
+            </label>
+            <label htmlFor={field("q")}>
+              Quantity
+              <input id={field("q")} inputMode="numeric" value={row.quantity} onChange={(e) => onChange({ quantity: e.target.value })} />
+            </label>
+          </>
+        )}
+        <label htmlFor={field("start")}>
+          Vesting starts
+          <input id={field("start")} type="datetime-local" value={row.start} onChange={(e) => onChange({ start: e.target.value })} />
+        </label>
+        <label htmlFor={field("end")}>
+          Fully vested at
+          <input id={field("end")} type="datetime-local" value={row.end} onChange={(e) => onChange({ end: e.target.value })} />
+        </label>
+        <label htmlFor={field("rec")}>
+          You can recover the rest from
+          <input id={field("rec")} type="datetime-local" value={row.recovery} onChange={(e) => onChange({ recovery: e.target.value })} />
+          <span className="hint">At least 30 days after “fully vested”. Until then, the funds stay locked.</span>
+        </label>
+      </div>
+      {invalid && (
+        <ul id={errId} className="error-list">
+          {problems.map((p) => (
+            <li key={p}>{p}</li>
+          ))}
+        </ul>
+      )}
+      {canRemove && (
+        <button type="button" className="btn btn-ghost btn-small" onClick={onRemove}>
+          Remove grant {index + 1}
+        </button>
+      )}
+    </fieldset>
+  );
+}
