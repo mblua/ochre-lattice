@@ -68,6 +68,21 @@ export interface OchreApi {
   listGrantsForBeneficiary(wallet: ConnectedWallet): Promise<Grant[]>;
   /** Claim everything vested so far (partial claim leaves the rest locked). */
   claim(wallet: ConnectedWallet, grant: Grant): Promise<{ txHash: string }>;
+  /**
+   * Resolve once a tx submitted through this API is in a block. Rejects with
+   * TxNotConfirmedError on timeout (the tx may still land).
+   */
+  awaitConfirmation(txHash: string): Promise<void>;
 }
 
 export const MAX_GRANTS_PER_TX = 3;
+
+/** How long the UI waits for a block before telling the user to refresh later. */
+export const CONFIRM_TIMEOUT_MS = 180_000;
+
+export class TxNotConfirmedError extends Error {
+  constructor(readonly txHash: string) {
+    super("Not in a block yet after 3 minutes. It may still land: refresh in a little while.");
+    this.name = "TxNotConfirmedError";
+  }
+}

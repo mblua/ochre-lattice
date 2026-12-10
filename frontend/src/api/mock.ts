@@ -122,6 +122,10 @@ export function createMockApi(opts: MockOptions = {}): OchreApi {
       return structuredClone(grants.filter((g) => wallet.keyHashes.includes(g.beneficiaryKeyHash)));
     },
 
+    async awaitConfirmation() {
+      await sleep(latency * 2);
+    },
+
     async claim(wallet, grant) {
       const g = grants.find((x) => x.receiptUnit === grant.receiptUnit);
       if (!g) throw new Error("Grant not found");

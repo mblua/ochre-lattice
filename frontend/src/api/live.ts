@@ -16,7 +16,7 @@ import type { AppConfig } from "../config";
 import type { FeeSettings } from "../lib/fee";
 import type { ConnectedWallet } from "../wallet/cip30";
 import type { Grant, GrantInput, OchreApi } from "./types";
-import { MAX_GRANTS_PER_TX } from "./types";
+import { CONFIRM_TIMEOUT_MS, MAX_GRANTS_PER_TX, TxNotConfirmedError } from "./types";
 import { grantProblems } from "./validate";
 
 export function createProvider(cfg: AppConfig): BlockfrostProvider | KoiosProvider {
@@ -101,6 +101,8 @@ function cip30(wallet: ConnectedWallet) {
 export function createLiveApiFromClient(client: ClientLike): OchreApi {
   /** Last raw grants seen, by receipt unit, so a claim uses the UTxO the user saw. */
   const seen = new Map<string, ClientGrant>();
+  /** Submitted txs, kept until confirmed, so the UI can wait for them. */
+  const pending = new Map<string, { awaitInclusion(o?: { timeoutMs?: number }): Promise<unknown> }>();
   const remember = (gs: ClientGrant[]) => {
     for (const g of gs) seen.set(g.receiptUnit, g);
     return gs.map(fromClientGrant);
@@ -128,6 +130,7 @@ export function createLiveApiFromClient(client: ClientLike): OchreApi {
         const { tx, receiptUnits, fee } = await client.createGrants(api, inputs.map(toClientInput), { nowMs: now });
         await tx.sign();
         await tx.submit();
+        pending.set(tx.txHash, tx);
         return { txHash: tx.txHash, receiptUnits, feeLovelace: fee };
       } catch (e) {
         throw walletError(e);
@@ -148,6 +151,23 @@ export function createLiveApiFromClient(client: ClientLike): OchreApi {
       return remember(all.filter((g) => g.datum.beneficiary.kind === "key" && wallet.keyHashes.includes(g.datum.beneficiary.hash)));
     },
 
+    async awaitConfirmation(txHash) {
+      const tx = pending.get(txHash);
+      if (!tx) return; // not ours, or already confirmed
+      try {
+        await tx.awaitInclusion({ timeoutMs: CONFIRM_TIMEOUT_MS });
+        pending.delete(txHash);
+      } catch (e) {
+        const code = (e as { code?: unknown })?.code;
+        if (code === "CONFIRM_TIMEOUT") throw new TxNotConfirmedError(txHash);
+        if (code === "SCRIPT_FAILED") {
+          pending.delete(txHash);
+          throw new Error("The transaction landed but a script failed; the collateral was taken. Nothing else changed.");
+        }
+        throw walletError(e);
+      }
+    },
+
     async claim(wallet, grant) {
       const api = cip30(wallet);
       let raw = seen.get(grant.receiptUnit);
@@ -160,6 +180,7 @@ export function createLiveApiFromClient(client: ClientLike): OchreApi {
         const tx = await client.claim(api, raw);
         await tx.sign();
         await tx.submit();
+        pending.set(tx.txHash, tx);
         seen.delete(grant.receiptUnit); // the UTxO moved; re-list to see the continuation
         return { txHash: tx.txHash };
       } catch (e) {
