@@ -265,5 +265,51 @@ const CAP = 5_000_000;
     await send(third.tx);
     await confirmed(provider, third.tx.txHash);
     expect(await client.listGrantsByReceipt(employer.wallet)).toHaveLength(3);
-  }, 600_000);
+
+    // ---- provenance through the provider (audit M-3): a fresh client has no
+    // cache, so it must look each receipt's mint tx up via YaciProvider.get.
+    const fresh = () => new OchreClient({ provider, network, deployment: launched.deployment, txTtlMs: TTL });
+    expect((await fresh().listGrantsByReceipt(employer.wallet)).map((g) => g.receiptUnit).sort()).toEqual(
+      (await client.listGrantsByReceipt(employer.wallet)).map((g) => g.receiptUnit).sort(),
+    );
+
+    // ---- recycled receipt (audit M-3): after grant 0 ends, the beneficiary
+    // claims everything (receipt included), re-locks the receipt at the
+    // vesting address with a fake datum. It must not be listed.
+    const unit0 = created.receiptUnits[0];
+    const g0 = (await client.findGrant(unit0))!;
+    await wait(Math.max(0, g0.datum.endTime + 65_000 - Date.now())); // claim's validFrom = now - 60 s >= end
+    const full = await client.claim(beneficiary.wallet, (await client.findGrant(unit0))!);
+    await send(full);
+    await confirmed(provider, full.txHash);
+    await poll(() => provider.fetchAddressUTxOs(beneficiary.address), (us) => us.some((u) => u.output.amount.some((a) => a.unit === unit0)));
+    const t3 = Date.now();
+    const fake: VestingDatum = {
+      ...g0.datum,
+      vesting: [
+        { policyId: "", assetName: "", total: 1_000_000n * ADA },
+        { policyId: client.receipt.policyId, assetName: unit0.slice(56), total: 1n },
+      ],
+      startTime: t3,
+      endTime: t3 + 3_600_000,
+      recoveryTime: t3 + 3_600_000 + GAP,
+    };
+    const relock = await client.builder.build(
+      [
+        output({
+          address: client.vestingAddress,
+          value: { lovelace: 3n * ADA, [unit0]: 1n },
+          datum: { type: "inline", data: vestingDatumToData(fake) },
+        }),
+      ],
+      { payer: beneficiary.wallet },
+    );
+    await send(relock);
+    await confirmed(provider, relock.txHash);
+    for (const c of [client, fresh()]) {
+      const units = (await c.listGrantsForBeneficiary(beneficiary.wallet)).map((g) => g.receiptUnit);
+      expect(units).not.toContain(unit0);
+      expect(units).toContain(created.receiptUnits[1]);
+    }
+  }, 900_000);
 });

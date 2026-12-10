@@ -3,6 +3,7 @@
 //
 //   npx tsx src/cli.ts status
 //   npx tsx src/cli.ts deploy                      # launch fee Settings (admin), write deployments/<net>.json
+//   npx tsx src/cli.ts fund <address> <ada>        # send ADA from MNEMONIC (e.g. to the admin)
 //   npx tsx src/cli.ts fee                         # current / pending fee
 //   npx tsx src/cli.ts grant <beneficiary> <ada> <minutes>   # one ADA grant vesting over <minutes>
 //   npx tsx src/cli.ts list
@@ -10,7 +11,9 @@
 //   npx tsx src/cli.ts propose <feeBps> <flatAda>  # as ADMIN_MNEMONIC
 //   npx tsx src/cli.ts apply                       # as ADMIN_MNEMONIC
 
-import { hasBundledBlueprint, launchOchre, assertSafeReceiptParams, type FeeConfig } from "./contract.js";
+import { output, TxBuilder } from "@meshsdk/core";
+
+import { hasBundledBlueprint, keyHashOf, launchOchre, assertSafeReceiptParams, type FeeConfig } from "./contract.js";
 import {
   createOchreClientFromEnv,
   createProvider,
@@ -31,6 +34,9 @@ export const LAUNCH_DEFAULTS = {
   lovelaceCap: 5_000_000,
   minRecoveryGapMs: 2_592_000_000, // 30 days
 };
+
+/** Commit of the contracts-library-aiken v0.2.0 tag (aiken.lock pins the tag). */
+const LIBRARY_AIKEN_COMMIT = "14845802e638f57c1a241a667fcc3fda1ba042fe";
 
 const networkName = (env: OchreEnv) => (env.provider.kind === "yaci" ? "devnet" : env.network);
 
@@ -54,16 +60,37 @@ async function main(argv: string[]): Promise<void> {
   const env = loaded.env;
   const net = networkName(env);
 
+  if (cmd === "fund") {
+    const [to, ada] = args;
+    const provider = createProvider(env.provider);
+    const network = await resolveNetwork(env, provider);
+    const wallet = await walletFromMnemonic(env.mnemonic, provider, env.networkId);
+    const tx = await new TxBuilder({ network, provider }).build(
+      [output({ address: need(to, "<address>"), value: { lovelace: BigInt(Math.round(Number(ada) * 1e6)) } })],
+      { payer: wallet },
+    );
+    await tx.sign();
+    await tx.submit();
+    console.log(`Sent ${ada} ADA to ${to}: ${tx.txHash}`);
+    return;
+  }
+
   if (cmd === "deploy") {
     if (loadDeployment(net)) throw new Error(`deployments/${net}.json exists; refusing to launch a second instance`);
     const treasury = need(process.env.TREASURY_ADDRESS?.trim() || undefined, "TREASURY_ADDRESS");
     // 1 day on public networks: customers see a price change 24 h ahead.
     const applyDelayMs = Number(process.env.APPLY_DELAY_MS?.trim() || (net === "devnet" ? 20_000 : 86_400_000));
     if (!(applyDelayMs > 0)) throw new Error("APPLY_DELAY_MS must be > 0");
+    // Audit L-6: the delay is fixed in the Settings hash forever.
+    if (net !== "devnet" && applyDelayMs < 3_600_000)
+      throw new Error("APPLY_DELAY_MS must be >= 3600000 (1 h) off-devnet; the default is 1 day");
     assertSafeReceiptParams(LAUNCH_DEFAULTS);
     const provider = createProvider(env.provider);
     const network = await resolveNetwork(env, provider);
     const admin = await walletFromMnemonic(need(env.adminMnemonic, "ADMIN_MNEMONIC"), provider, env.networkId);
+    const deployer = await walletFromMnemonic(env.mnemonic, provider, env.networkId);
+    if (keyHashOf(await admin.getChangeAddress()) === keyHashOf(await deployer.getChangeAddress()))
+      throw new Error("ADMIN_MNEMONIC must differ from MNEMONIC (admin key != deployer key)");
     const feeConfig: FeeConfig = { feeBps: LAUNCH_DEFAULTS.feeBps, flatFeeLovelace: LAUNCH_DEFAULTS.flatFeeLovelace, treasury };
     const { tx, deployment } = await launchOchre({
       provider,
@@ -76,6 +103,7 @@ async function main(argv: string[]): Promise<void> {
       lovelaceCap: LAUNCH_DEFAULTS.lovelaceCap,
       minRecoveryGapMs: LAUNCH_DEFAULTS.minRecoveryGapMs,
     });
+    deployment.library.aikenCommit = LIBRARY_AIKEN_COMMIT;
     await tx.sign();
     await tx.submit();
     console.log(`Settings launched: ${tx.txHash}`);

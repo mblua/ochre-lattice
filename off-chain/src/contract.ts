@@ -220,7 +220,46 @@ export type OchreClientInput = {
   deployment: OchreDeployment;
   /** Grant tx validity window in ms (default `GRANT_TX_TTL_MS`). */
   txTtlMs?: number;
+  /**
+   * Tx hash that first minted a receipt (`unit`). Default: the provider's
+   * Blockfrost-style `get("assets/<unit>").initial_mint_tx_hash` (Mesh
+   * BlockfrostProvider / YaciProvider; Demeter). Pass one for other providers
+   * (e.g. Koios `asset_info` → `minting_tx_hash`).
+   */
+  mintTxOf?: (unit: string) => Promise<string>;
 };
+
+/** Where a receipt was minted: its grant's address and datum at creation. */
+type ReceiptOrigin = { address: string; datumKey: string };
+
+const datumKey = (d: VestingDatum) =>
+  JSON.stringify(d, (_k, v) => (typeof v === "bigint" ? v.toString() : v));
+
+/**
+ * Default receipt mint-tx lookup through a Blockfrost-compatible `get`:
+ * `assets/<unit>` → `initial_mint_tx_hash` (Blockfrost, Demeter), else the
+ * first mint in `assets/<unit>/history` (Yaci Store has only this one;
+ * Blockfrost marks mints `action: "minted"`, Yaci `mint_type: "MINT"`).
+ */
+function blockfrostMintTxOf(provider: OchreProvider): (unit: string) => Promise<string> {
+  const isHash = (h: unknown): h is string => typeof h === "string" && /^[0-9a-f]{64}$/.test(h);
+  return async (unit) => {
+    const get = (provider as { get?: (url: string) => Promise<any> }).get;
+    if (typeof get !== "function") throw new Error("Provider has no get(); pass `mintTxOf`");
+    try {
+      const info = await get.call(provider, `assets/${unit}`);
+      if (isHash(info?.initial_mint_tx_hash)) return info.initial_mint_tx_hash;
+    } catch {
+      // no such endpoint (Yaci Store): try the history below
+    }
+    const history = await get.call(provider, `assets/${unit}/history` /* oldest first by default */);
+    const first = Array.isArray(history)
+      ? history.find((h: any) => h?.action === "minted" || h?.mint_type === "MINT")
+      : undefined;
+    if (!isHash(first?.tx_hash)) throw new Error(`No mint tx for ${unit}`);
+    return first.tx_hash;
+  };
+}
 
 export class OchreClient {
   readonly provider: OchreProvider;
@@ -228,10 +267,14 @@ export class OchreClient {
   readonly builder: TxBuilder;
   readonly receipt: { code: string; version: "V3"; policyId: string };
   readonly txTtlMs: number;
+  private readonly mintTxOf: (unit: string) => Promise<string>;
+  /** Receipt origins found so far (a mint tx never changes). */
+  private readonly origins = new Map<string, ReceiptOrigin>();
 
   constructor(input: OchreClientInput) {
     this.provider = input.provider;
     this.txTtlMs = input.txTtlMs ?? GRANT_TX_TTL_MS;
+    this.mintTxOf = input.mintTxOf ?? blockfrostMintTxOf(input.provider);
     this.deployment = input.deployment;
     this.builder = new TxBuilder({ network: input.network, provider: input.provider });
     const d = input.deployment;
@@ -308,10 +351,12 @@ export class OchreClient {
     const fee = this.feeFor(settings.current, grants);
 
     const receiptUnits: string[] = [];
+    const origins: [string, ReceiptOrigin][] = [];
     const grantOutputs = grants.map((g, i) => {
       if (!(g.startTime < g.endTime)) throw new Error(`Grant ${i}: start must be before end`);
       const minRec = minRecoveryTime(g.endTime, until, gap);
-      const recoveryTime = g.recoveryTime ?? minRec;
+      // Default: the on-chain minimum + 1 s margin for slot rounding.
+      const recoveryTime = g.recoveryTime ?? minRec + 1_000;
       if (recoveryTime < minRec)
         throw new Error(`Grant ${i}: recoveryTime must be >= ${new Date(minRec).toISOString()}`);
       const name = receiptName(seed, i);
@@ -324,6 +369,7 @@ export class OchreClient {
         endTime: g.endTime,
         recoveryTime,
       };
+      origins.push([this.receipt.policyId + name, { address: this.vestingAddress, datumKey: datumKey(datum) }]);
       const value: Record<string, bigint> = {};
       for (const a of datum.vesting) value[unitOf(a)] = a.total;
       // Scheduled ada below the floor gets min-UTxO room (on-chain cap allows it);
@@ -355,13 +401,41 @@ export class OchreClient {
       ],
       { payer: wallet },
     );
+    // We know where these receipts start: no lookup needed (indexers may lag).
+    for (const [unit, origin] of origins) this.origins.set(unit, origin);
     return { tx, receiptUnits, fee, seed };
   }
 
   /**
+   * Address + datum of the output that received `unit` in its mint tx, or
+   * null if it can't be established (not cached, so a lagging indexer can
+   * catch up). Audit M-3: a released receipt re-locked with another datum
+   * must not pass as a grant.
+   */
+  private async receiptOrigin(unit: string): Promise<ReceiptOrigin | null> {
+    const known = this.origins.get(unit);
+    if (known) return known;
+    try {
+      const outputs = await this.provider.fetchUTxOs(await this.mintTxOf(unit));
+      const out = outputs.find(
+        (u) => u.output.amount.some((a) => a.unit === unit) && u.output.plutusData,
+      );
+      if (!out) return null;
+      const origin = { address: out.output.address, datumKey: datumKey(vestingDatumFromCbor(out.output.plutusData!)) };
+      this.origins.set(unit, origin);
+      return origin;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
    * Receipt-backed grants: UTxOs at the vesting address holding exactly one
-   * token of our receipt policy. Never lists other UTxOs at the shared
-   * vesting address. Reads through the provider's `fetchAddressUTxOs`.
+   * token of our receipt policy, whose address and datum equal those the
+   * receipt was minted into (library continuations copy both, so a grant
+   * stays listed after claims; a recycled receipt does not). Never lists
+   * other UTxOs at the shared vesting address. Grants whose origin can't be
+   * looked up are left out.
    */
   async listGrants(filter: { beneficiary?: string; locker?: string } = {}, nowMs = Date.now()): Promise<Grant[]> {
     const utxos = await this.provider.fetchAddressUTxOs(this.vestingAddress);
@@ -381,6 +455,8 @@ export class OchreClient {
       if (filter.beneficiary && (datum.beneficiary.kind !== "key" || datum.beneficiary.hash !== keyHashOf(filter.beneficiary)))
         continue;
       if (filter.locker && (datum.locker.kind !== "key" || datum.locker.hash !== keyHashOf(filter.locker))) continue;
+      const origin = await this.receiptOrigin(receiptUnit);
+      if (!origin || origin.address !== utxo.output.address || origin.datumKey !== datumKey(datum)) continue;
       grants.push({ utxo, receiptUnit, datum, assets: grantAssets(utxo, datum, pid, nowMs) });
     }
     return grants;

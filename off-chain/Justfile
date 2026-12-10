@@ -32,6 +32,10 @@ dev: _install
 deploy: _install
     npx tsx src/cli.ts deploy
 
+# Send <ada> from MNEMONIC to <address> (e.g. fund the Settings admin before deploy).
+fund address ada: _install
+    npx tsx src/cli.ts fund {{address}} {{ada}}
+
 # Current and pending fee.
 fee: _install
     npx tsx src/cli.ts fee
