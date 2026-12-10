@@ -1,0 +1,118 @@
+# Ochre Grants — protocol spec
+
+An employer locks ADA and tokens for a beneficiary on a linear schedule. One
+transaction creates one or more grants, pays the protocol fee, and mints one
+receipt NFT per grant. The receipt lives **inside** the grant.
+
+Built on [contracts-library](https://github.com/input-output-hk/contracts-library)
+v0.2.0 (preview, **not audited**):
+
+- **Linear vesting** (used as-is): holds each grant and enforces claims and
+  recovery. Spec: `docs/vesting/spec.md` in contracts-library.
+- **Settings** (`settings_typed`, used as-is): holds the fee config. Changes
+  wait `apply_delay`. Spec: `docs/settings/spec.md`.
+- **`grant_receipt`** (ours): the minting policy below. It checks every lock
+  on-chain (the library does not check locks) and enforces the fee.
+
+## Actors
+
+| Actor | Does |
+|---|---|
+| Employer (locker) | Creates grants; may recover what is left after `recovery_time`. |
+| Beneficiary | Claims vested funds (library `Claim`). |
+| Admin | Proposes and applies fee changes (Settings `propose_auth`/`apply_auth`). |
+| Treasury | Receives fees. Address is in the fee config. |
+
+## Assets
+
+- **Grant**: a UTxO at the library vesting script address with an inline
+  `VestingDatum`. Its bundle lists the scheduled assets and the receipt.
+- **Receipt**: 1 token of the `grant_receipt` policy, named
+  `blake2b_256(seed.tx_id ++ u16be(seed.output_index) ++ u16be(i))`.
+  Listed in the bundle with total 1, so it vests as 0 until `end_time` and
+  every claim must keep it in the continuation. The receipt unit is the
+  grant's stable id. After `end_time` the beneficiary takes it.
+- **Settings NFT**: identifies the Settings UTxO (library).
+
+## Fee config (Settings `current`)
+
+```
+FeeSettings { config: FeeConfig { fee_bps: Int, flat_fee_lovelace: Int, treasury: Address } }
+```
+
+Wrapped in a one-field record because `settings_typed` accepts only
+`Constr(0, [_])`. Launch values: `fee_bps = 20`, `flat_fee_lovelace = 5_000_000`.
+
+Fee for a transaction creating `n` grants:
+`flat_fee_lovelace * n + floor(sum(ada_total) * fee_bps / 10_000)`.
+`ada_total` is the scheduled ada of a grant (0 if it schedules no ada).
+
+## `grant_receipt` minting policy
+
+Parameters (fixed in the script hash): `vesting_hash`, `settings_policy`,
+`settings_token_name`, `lovelace_cap` (5 ADA), `min_recovery_gap` (30 days).
+
+Redeemer `MintReceipts { seed }` succeeds only when **all** hold:
+
+1. `seed` is spent by the transaction (in `inputs`).
+2. No spent input is at the vesting script (any stake credential).
+3. Every output whose payment credential is the vesting script is a grant
+   (fail, never skip):
+   - inline `VestingDatum`; beneficiary and locker hashes are 28 bytes;
+   - `start_time < end_time < recovery_time` and
+     `recovery_time >= max(end_time, tx_upper_bound) + min_recovery_gap`
+     (the tx must have a finite upper bound);
+   - bundle: 1–10 entries, strictly ascending, every total > 0; an ada entry
+     is `("", "")`;
+   - exactly one token of this policy, quantity 1, named in the set below;
+   - native tokens equal the bundle totals exactly; no unlisted tokens;
+   - `ada_total <= lovelace <= max(ada_total, lovelace_cap)`;
+   - no reference script.
+4. The Settings UTxO is a reference input (found by its NFT); its `current`
+   casts to `FeeSettings`, with `0 <= fee_bps <= 10_000` and
+   `flat_fee_lovelace >= 0`.
+5. Lovelace in outputs paid to exactly `treasury` with inline datum `seed`
+   is at least the fee.
+6. The mint under this policy is exactly `{ receipt_name(seed, i): 1 }` for
+   `i` in `0..n-1`, `n` = number of grants, `n >= 1`.
+
+Redeemer `BurnReceipts` succeeds when every quantity under this policy is
+negative.
+
+## Transactions
+
+| Tx | Inputs | Reference inputs | Outputs | Mint |
+|---|---|---|---|---|
+| Launch (admin) | admin seed | – | Settings UTxO (NFT + fee config) | Settings NFT |
+| Create grants (employer) | employer seed + funds | Settings UTxO | n grants, fee to treasury (datum = seed), change | n receipts |
+| Claim (beneficiary) | grant | – | continuation (same datum, rest + receipt), payout | – |
+| Propose fee (admin) | Settings UTxO | – | Settings UTxO with `next`, `next_apply` | – |
+| Apply fee (admin, after `next_apply`) | Settings UTxO | – | Settings UTxO with `current = next` | – |
+| Recover (employer, after `recovery_time`) | grant | – | anything | – |
+
+Claim and recover are the library's `Claim` / `Cancel`; our policy does not
+run there.
+
+## Invariants
+
+- Every grant with a receipt was checked on-chain at creation (rule 3) and
+  paid the fee from the Settings in force (rules 4–5).
+- A receipt stays inside its grant until `end_time` (library continuation rule).
+- Receipt names are unique: the seed outref can be spent once.
+- The employer cannot recover vested funds sooner than 30 days after
+  `max(end_time, creation tx upper bound)`.
+
+## Known limits
+
+- The vesting script is shared by every library user, and the library does
+  not check locks. Only grants carrying a receipt are Ochre grants; the
+  frontend lists only those. The fee applies to Ochre grants, not to every
+  lock at that address.
+- The percentage fee counts ada only; token-only grants pay the flat fee.
+- After `recovery_time` the employer can take everything left, vested or
+  not (library `Cancel`). Beneficiaries should claim before then.
+- A script beneficiary needs a registered stake credential to claim.
+- Fee changes need an admin `Apply` transaction after `apply_delay`.
+- Closing the Settings (library `Close`) would stop new grants forever;
+  existing grants are unaffected.
+- contracts-library v0.2.0 is a preview and is not audited.

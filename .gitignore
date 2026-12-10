@@ -36,3 +36,6 @@ blueprint/plutus.json
 
 # Local git worktrees used for parallel work
 .worktrees/
+
+# Devnet deployment records change on every devnet restart
+deployments/devnet.json

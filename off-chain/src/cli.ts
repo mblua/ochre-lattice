@@ -1,127 +1,157 @@
-import { getBundledValidators, hasBundledBlueprint } from "./contract.js";
-import { createGiftCardContractFromEnv, loadEnv, topupOnDevnet } from "./node.js";
-
-// Runnable entry point for `just dev` / `npm start` and the `create` / `redeem`
-// commands. It submits real transactions when the blueprint is bundled and the
-// required environment variables are present, and degrades to guidance
-// otherwise. The blueprint is bundled from ../blueprint/plutus.json before this
-// runs (the npm "pre" hooks call scripts/bundle-blueprint.mjs).
+// Ochre Grants CLI (backend / operator use). Reads ../.env (network, devnet
+// connection) and the gitignored .env (mnemonics, provider key).
 //
-//   npm start                       # status: blueprint + env readiness
-//   npx tsx src/cli.ts create <name> <lovelace>
-//   npx tsx src/cli.ts redeem <createTxHash>
+//   npx tsx src/cli.ts status
+//   npx tsx src/cli.ts deploy                      # launch fee Settings (admin), write deployments/<net>.json
+//   npx tsx src/cli.ts fee                         # current / pending fee
+//   npx tsx src/cli.ts grant <beneficiary> <ada> <minutes>   # one ADA grant vesting over <minutes>
+//   npx tsx src/cli.ts list
+//   npx tsx src/cli.ts claim <receiptUnit>         # as BENEFICIARY_MNEMONIC
+//   npx tsx src/cli.ts propose <feeBps> <flatAda>  # as ADMIN_MNEMONIC
+//   npx tsx src/cli.ts apply                       # as ADMIN_MNEMONIC
 
-function printStatus(): void {
+import { hasBundledBlueprint, launchOchre, assertSafeReceiptParams, type FeeConfig } from "./contract.js";
+import {
+  createOchreClientFromEnv,
+  createProvider,
+  loadDeployment,
+  loadEnv,
+  type OchreEnv,
+  resolveNetwork,
+  saveDeployment,
+  walletFromMnemonic,
+} from "./node.js";
+
+const ADA = 1_000_000n;
+
+/** Default launch parameters (same on devnet and preprod, per the audit). */
+export const LAUNCH_DEFAULTS = {
+  feeBps: 20,
+  flatFeeLovelace: 5_000_000n,
+  lovelaceCap: 5_000_000,
+  minRecoveryGapMs: 2_592_000_000, // 30 days
+};
+
+const networkName = (env: OchreEnv) => (env.provider.kind === "yaci" ? "devnet" : env.network);
+
+function need<T>(v: T | undefined, what: string): T {
+  if (v === undefined) throw new Error(`Missing ${what} (see .env.example)`);
+  return v;
+}
+
+async function main(argv: string[]): Promise<void> {
+  const [cmd = "status", ...args] = argv;
   if (!hasBundledBlueprint()) {
-    console.log("No blueprint bundled.");
-    console.log(
-      "Build the on-chain component first:  just -f ../on-chain/Justfile build",
-    );
+    console.log("No blueprint bundled. Build the on-chain component first: just -f ../on-chain/Justfile build");
+    return;
+  }
+  const loaded = loadEnv();
+  if (!loaded.ok) {
+    console.log("To submit transactions, set (see .env.example):");
+    for (const key of loaded.missing) console.log(`  - ${key}`);
+    return;
+  }
+  const env = loaded.env;
+  const net = networkName(env);
+
+  if (cmd === "deploy") {
+    if (loadDeployment(net)) throw new Error(`deployments/${net}.json exists; refusing to launch a second instance`);
+    const treasury = need(process.env.TREASURY_ADDRESS?.trim() || undefined, "TREASURY_ADDRESS");
+    const applyDelayMs = Number(process.env.APPLY_DELAY_MS ?? (net === "devnet" ? 20_000 : 3_600_000));
+    if (!(applyDelayMs > 0)) throw new Error("APPLY_DELAY_MS must be > 0");
+    assertSafeReceiptParams(LAUNCH_DEFAULTS);
+    const provider = createProvider(env.provider);
+    const network = await resolveNetwork(env, provider);
+    const admin = await walletFromMnemonic(need(env.adminMnemonic, "ADMIN_MNEMONIC"), provider, env.networkId);
+    const feeConfig: FeeConfig = { feeBps: LAUNCH_DEFAULTS.feeBps, flatFeeLovelace: LAUNCH_DEFAULTS.flatFeeLovelace, treasury };
+    const { tx, deployment } = await launchOchre({
+      provider,
+      network,
+      networkName: net,
+      networkId: env.networkId,
+      adminWallet: admin,
+      feeConfig,
+      applyDelayMs,
+      lovelaceCap: LAUNCH_DEFAULTS.lovelaceCap,
+      minRecoveryGapMs: LAUNCH_DEFAULTS.minRecoveryGapMs,
+    });
+    await tx.sign();
+    await tx.submit();
+    console.log(`Settings launched: ${tx.txHash}`);
+    console.log(`Deployment written: ${saveDeployment(deployment)}`);
     return;
   }
 
-  const { giftCard, redeem } = getBundledValidators();
-  console.log("Bundled on-chain blueprint:");
-  console.log(`  gift_card (mint):  ${giftCard.length} hex chars`);
-  console.log(`  redeem    (spend): ${redeem.length} hex chars`);
-  console.log("");
-
-  const env = loadEnv();
-  if (env.ok) {
-    console.log("Environment ready.");
-    console.log("Run a transaction:");
-    console.log("  npx tsx src/cli.ts create <tokenName> <lovelace>");
-    console.log("  npx tsx src/cli.ts redeem <createTxHash>");
-  } else {
-    console.log("To submit transactions, set the following (see .env.example):");
-    for (const key of env.missing) console.log(`  - ${key}`);
+  const deployment = loadDeployment(net);
+  if (!deployment) {
+    console.log(`No deployments/${net}.json. Run: npx tsx src/cli.ts deploy`);
+    return;
   }
-}
+  const { provider, client } = await createOchreClientFromEnv(env, deployment);
+  const employer = () => walletFromMnemonic(env.mnemonic, provider, env.networkId);
 
-function requireEnv() {
-  if (!hasBundledBlueprint()) {
-    throw new Error(
-      "No blueprint bundled. Build on-chain first: " +
-        "just -f ../on-chain/Justfile build",
-    );
-  }
-  const env = loadEnv();
-  if (!env.ok) {
-    throw new Error(
-      `Missing required configuration: ${env.missing.join(", ")}. ` +
-        "See .env.example.",
-    );
-  }
-  return env.env;
-}
-
-async function create(tokenName: string, lovelace: string): Promise<void> {
-  const env = requireEnv();
-  const { contract, wallet, provider } = await createGiftCardContractFromEnv({ env });
-
-  // On a local devnet, top the wallet up from the faucet so a fresh wallet has
-  // funds + collateral. Amount is in ADA. No-op (and not needed) on Blockfrost.
-  const address = await wallet.getChangeAddress();
-  const topped = await topupOnDevnet(provider, address, "10000"); // 10,000 ADA
-  if (topped) console.log(`Funded ${address.slice(0, 20)}… from the devnet faucet.`);
-
-  const built = await contract.createGiftCard(tokenName, { lovelace: BigInt(lovelace) });
-  await built.sign(); // the wallet signs
-  await built.submit();
-  const { txHash } = built;
-
-  console.log(`Gift card "${tokenName}" created.`);
-  console.log(`  tx: ${txHash}`);
-  console.log("Once it is confirmed on chain, redeem it with:");
-  console.log(`  npx tsx src/cli.ts redeem ${txHash}`);
-}
-
-async function redeem(createTxHash: string): Promise<void> {
-  const env = requireEnv();
-  const { contract } = await createGiftCardContractFromEnv({ env });
-
-  const giftCardUtxo = await contract.getGiftCardUtxo(createTxHash);
-  if (giftCardUtxo === undefined) {
-    throw new Error(
-      `No gift-card UTxO (output with an inline datum) found in tx ${createTxHash}.`,
-    );
-  }
-
-  const built = await contract.redeemGiftCard(giftCardUtxo);
-  await built.sign();
-  await built.submit();
-  const { txHash } = built;
-
-  console.log("Gift card redeemed; assets released to your wallet.");
-  console.log(`  tx: ${txHash}`);
-}
-
-async function main(): Promise<void> {
-  const [command, ...args] = process.argv.slice(2);
-
-  switch (command) {
-    case undefined:
+  switch (cmd) {
     case "status":
-      printStatus();
+      console.log(JSON.stringify(deployment, null, 2));
       break;
-    case "create":
-      if (args.length < 2) {
-        throw new Error("usage: create <tokenName> <lovelace>");
-      }
-      await create(args[0]!, args[1]!);
+    case "fee": {
+      const f = await client.readFeeSettings();
+      console.log({ current: f.current, next: f.next, nextApply: f.nextApplyMs && new Date(f.nextApplyMs).toISOString() });
       break;
-    case "redeem":
-      if (args.length < 1) {
-        throw new Error("usage: redeem <createTxHash>");
-      }
-      await redeem(args[0]!);
+    }
+    case "grant": {
+      const [beneficiary, ada, minutes] = args;
+      const now = Date.now();
+      const { tx, receiptUnits, fee } = await client.createGrants(await employer(), [
+        {
+          beneficiary: need(beneficiary, "<beneficiary>"),
+          assets: [{ unit: "lovelace", quantity: BigInt(Math.round(Number(ada) * 1e6)) }],
+          startTime: now,
+          endTime: now + Number(minutes ?? 60) * 60_000,
+        },
+      ]);
+      await tx.sign();
+      await tx.submit();
+      console.log(`Grant tx ${tx.txHash} · fee ${Number(fee) / 1e6} ADA · receipt ${receiptUnits[0]}`);
       break;
+    }
+    case "list":
+      for (const g of await client.listGrants())
+        console.log(g.receiptUnit, g.utxo.input.txHash + "#" + g.utxo.input.outputIndex, g.assets);
+      break;
+    case "claim": {
+      const wallet = await walletFromMnemonic(need(env.beneficiaryMnemonic, "BENEFICIARY_MNEMONIC"), provider, env.networkId);
+      const grant = await client.findGrant(need(args[0], "<receiptUnit>"));
+      if (!grant) throw new Error("Grant not found");
+      const tx = await client.claim(wallet, grant);
+      await tx.sign();
+      await tx.submit();
+      console.log(`Claim tx ${tx.txHash}`);
+      break;
+    }
+    case "propose":
+    case "apply": {
+      const admin = await walletFromMnemonic(need(env.adminMnemonic, "ADMIN_MNEMONIC"), provider, env.networkId);
+      const current = (await client.readFeeSettings()).current;
+      const tx =
+        cmd === "propose"
+          ? await client.proposeFee(admin, {
+              ...current,
+              feeBps: Number(args[0]),
+              flatFeeLovelace: BigInt(Math.round(Number(args[1]) * Number(ADA))),
+            })
+          : await client.applyFee(admin);
+      await tx.sign();
+      await tx.submit();
+      console.log(`${cmd} tx ${tx.txHash}`);
+      break;
+    }
     default:
-      throw new Error(`Unknown command "${command}". Use: status | create | redeem`);
+      throw new Error(`Unknown command: ${cmd}`);
   }
 }
 
-main().catch((err) => {
+main(process.argv.slice(2)).catch((err) => {
   console.error(err instanceof Error ? err.message : err);
   process.exit(1);
 });
