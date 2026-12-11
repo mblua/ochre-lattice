@@ -1,0 +1,3 @@
+# Issues are opened through a form. Add `contact_links` here to send questions to
+# Discussions and security reports to a private advisory.
+blank_issues_enabled: false
