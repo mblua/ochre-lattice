@@ -17,6 +17,12 @@ _install:
 build: _install
     @npm run --silent build
 
+# Static build for a PUBLIC site (salaria.fi): keyless Koios on preprod.
+# Fails if any provider key is set (env or frontend/.env* files) or if
+# dist/ contains a key-like string afterwards (audit L-8).
+build-hosted: _install
+    @npx tsc -b && npx vite build --mode hosted
+
 # Unit tests (fee math, vesting math, validation, mock API, config).
 test: _install
     @npm run --silent test
