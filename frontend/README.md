@@ -1,6 +1,6 @@
-# Ochre Grants — frontend (preprod)
+# Salaria — frontend (preprod)
 
-Vite + React + TypeScript dApp for Ochre Grants. Three screens:
+**Salaria: on-chain payroll for Cardano teams.** This is the web app for its first module, **Grants**: vesting in ADA and tokens. Vite + React + TypeScript. Three screens:
 
 - **Employer**: connect a CIP-30 wallet, create 1–3 grants (ADA + optional token, start / end / recovery), see the fee breakdown, sign one transaction.
 - **Beneficiary**: see your grants, the vested amount live, and claim (partial claims allowed).
@@ -35,6 +35,16 @@ In a multi-address wallet, grants are found for every address the wallet reports
 | `VITE_EXPLORER_URL` | explorer for tx links |
 
 **Every `VITE_*` value is bundled into the page and visible to anyone who loads it.** Use your own key for local use only. The wallet signs; no mnemonic or signing key is ever needed here.
+
+## Hosted build (public site)
+
+Every `VITE_*` value ends up in the bundle, so a site other people load must not contain a Blockfrost key. Build it keyless with Koios:
+
+```bash
+VITE_API_MODE=live VITE_PROVIDER=koios VITE_BLOCKFROST_PROJECT_ID= just -f frontend/Justfile build   # static files in frontend/dist
+```
+
+The build prints a warning when a Blockfrost key would be bundled.
 
 ## Other commands
 

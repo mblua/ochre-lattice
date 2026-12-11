@@ -43,7 +43,7 @@ test-frontend:
     @just -f frontend/Justfile test
 
 # --- The app (one command) ---
-# Run the Ochre Grants dApp at http://localhost:5173 against preprod.
+# Run the Salaria dApp (Grants module) at http://localhost:5173 against preprod.
 # Builds the contract blueprint and the off-chain client first, so the order
 # never matters. Config: frontend/.env.local (copy frontend/.env.example);
 # without it the app starts in mock mode. Needs aiken, Node 22+ and just.

@@ -1,5 +1,5 @@
 /**
- * Ochre Grants protocol fee, mirroring the `grant_receipt` policy rule:
+ * Salaria Grants protocol fee, mirroring the `grant_receipt` policy rule:
  *
  *   required = flat_fee_lovelace * n_grants + floor(sum(ada_total) * fee_bps / 10_000)
  *

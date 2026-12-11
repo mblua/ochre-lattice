@@ -19,7 +19,7 @@ try {
 } catch (e) {
   root.render(
     <main className="fatal" role="alert">
-      <h1>Ochre Grants cannot start</h1>
+      <h1>Salaria cannot start</h1>
       <p>{e instanceof Error ? e.message : String(e)}</p>
       <p>Check frontend/.env.local against frontend/.env.example.</p>
     </main>,

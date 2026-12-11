@@ -2,7 +2,7 @@
   "name": "ochre-grants-frontend",
   "private": true,
   "version": "0.0.0",
-  "description": "Ochre Grants dApp (preprod): create, claim and track grant vesting with a CIP-30 wallet",
+  "description": "Salaria dApp, Grants module (preprod): create, claim and track grant vesting with a CIP-30 wallet",
   "type": "module",
   "engines": {
     "node": ">=22"
