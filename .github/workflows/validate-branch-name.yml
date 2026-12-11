@@ -1,0 +1,46 @@
+name: Validate branch name
+
+on:
+  push:
+    branches-ignore:
+      - main
+      - 'release/**'
+      - 'hotfix/**'
+      - 'dependabot/**'
+      - 'revert/**'
+      - 'gh-readonly-queue/**'
+
+permissions:
+  contents: read
+  issues: read
+
+concurrency:
+  group: validate-branch-name-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate-branch-name:
+    name: validate-branch-name
+    # Skip branch-deletion push events (after-SHA is all zeros).
+    if: github.event.deleted != true && github.event.after != '0000000000000000000000000000000000000000'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout (full history for the cutoff ancestor check)
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 22
+
+      - name: Self-test
+        run: node scripts/validate-branch-name.mjs --self-test
+
+      - name: Validate branch name and issue state
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: node scripts/validate-branch-name.mjs --branch "$GITHUB_REF_NAME" --check-issue

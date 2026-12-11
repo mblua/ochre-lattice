@@ -95,6 +95,16 @@ Then run `/cardano-context` to persist Cardano directives into this project. (Ot
 - `setup-devnet` — local devnet / testnet setup and connection
 - `query-chain` — choosing how to read chain data (Blockfrost / Ogmios / indexers)
 
+## Issues and branches
+
+Every change starts from an open GitHub issue that says what changes, why, and how to tell it is done.
+
+- Name the branch `<type>/<issue-number>-<slug>`, for example `feat/12-grant-claim`. `<type>` is one of `bug`, `chore`, `ci`, `docs`, `feat`, `feature`, `fix`, `refactor`, `style`, `test`; the slug is lowercase kebab-case, at most 50 characters.
+- One issue, one branch, even when the work has phases: each phase is a commit on that branch.
+- Check the name before pushing: `node scripts/validate-branch-name.mjs` (add `--check-issue` to also check that the issue is open; needs `gh`).
+- The `Validate branch name` workflow runs the same check on every push. `main` is exempt.
+- Open issues with the bug or feature form; blank issues are disabled.
+
 ## Gotchas
 
 - **Don't hand-edit connection URLs in `.env`.** They're populated at runtime by whichever component provides a local endpoint (see Golden rule 3). Blank is a valid state — it means "use the public fallback."
