@@ -34,7 +34,7 @@ const canRun = indexerUrl !== "" && hasBundledBlueprint();
 const requireDevnet = (process.env.CARDANO_INIT_REQUIRE_DEVNET ?? "").trim() !== "";
 
 if (requireDevnet && indexerUrl !== "" && !hasBundledBlueprint()) {
-  describe("Ochre Grants on a Yaci devnet", () => {
+  describe("Salaria on a Yaci devnet", () => {
     it("must run under CARDANO_INIT_REQUIRE_DEVNET (devnet is live)", () => {
       throw new Error("Devnet is live but no bundled blueprint — build the on-chain component first.");
     });
@@ -119,7 +119,7 @@ const TTL = 60_000; // inside the devnet's short time horizon
 const GAP = 2_592_000_000; // same as preprod (audit condition)
 const CAP = 5_000_000;
 
-(canRun ? describe : describe.skip)("Ochre Grants on a Yaci devnet", () => {
+(canRun ? describe : describe.skip)("Salaria on a Yaci devnet", () => {
   it("launch → grants → list → claim → propose/apply fee, and rejects bad txs", async () => {
     const provider = new YaciProvider(indexerUrl, adminUrl);
     const network = await resolveNetwork(

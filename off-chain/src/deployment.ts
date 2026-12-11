@@ -1,4 +1,4 @@
-// The record of one Ochre Grants deployment (devnet or preprod). On preprod it
+// The record of one Salaria deployment (devnet or preprod). On preprod it
 // is committed as deployments/preprod.json. Browser-safe.
 
 import type { OutRef } from "./data.js";

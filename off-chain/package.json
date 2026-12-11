@@ -1,7 +1,7 @@
 {
   "name": "ochre-lattice-off-chain",
   "version": "0.0.0",
-  "description": "Ochre Grants off-chain client (grant vesting + fee receipts on contracts-library) — importable as a library",
+  "description": "Salaria off-chain client (grant vesting + fee receipts on contracts-library) — importable as a library",
   "type": "module",
   "main": "./dist/index.js",
   "module": "./dist/index.js",

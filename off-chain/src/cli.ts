@@ -1,4 +1,4 @@
-// Ochre Grants CLI (backend / operator use). Reads ../.env (network, devnet
+// Salaria CLI (backend / operator use). Reads ../.env (network, devnet
 // connection) and the gitignored .env (mnemonics, provider key).
 //
 //   npx tsx src/cli.ts status

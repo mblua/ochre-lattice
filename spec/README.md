@@ -21,5 +21,5 @@ against: if the code and the spec disagree, one of them is wrong.
 
 ## Documents
 
-- [`grants.md`](grants.md): Ochre Grants — grant vesting with an on-chain fee
+- [`grants.md`](grants.md): Salaria — grant vesting with an on-chain fee
   receipt, built on the contracts-library linear vesting and settings.

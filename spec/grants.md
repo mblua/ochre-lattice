@@ -1,4 +1,7 @@
-# Ochre Grants — protocol spec
+# Salaria — protocol spec
+
+> Codename in code and packages: `ochre` (`OchreClient`, `on-chain/lib/ochre`,
+> `ochre-lattice-off-chain`). Only the product name changed.
 
 An employer locks ADA and tokens for a beneficiary on a linear schedule. One
 transaction creates one or more grants, pays the protocol fee, and mints one
@@ -106,8 +109,8 @@ run there.
 ## Known limits
 
 - The vesting script is shared by every library user, and the library does
-  not check locks. Only grants carrying a receipt are Ochre grants; the
-  frontend lists only those. The fee applies to Ochre grants, not to every
+  not check locks. Only grants carrying a receipt are Salaria grants; the
+  frontend lists only those. The fee applies to Salaria grants, not to every
   lock at that address.
 - The percentage fee counts ada only; token-only grants pay the flat fee.
 - Listing grants scans the whole shared vesting address (all library users),

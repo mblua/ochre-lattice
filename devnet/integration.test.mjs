@@ -124,7 +124,7 @@ async function main() {
     if (validators.length === 0) {
       fail("../blueprint/plutus.json has no validators.");
     }
-    // The Ochre Grants scripts: our policy + the two library validators.
+    // The Salaria scripts: our policy + the two library validators.
     const titles = validators.map((v) => v.title);
     for (const need of ["grant_receipt.mint", "linear_vesting.spend", "settings_typed.spend", "settings_typed.mint"]) {
       if (!titles.some((t) => t.endsWith(need))) fail(`../blueprint/plutus.json has no ${need} validator.`);

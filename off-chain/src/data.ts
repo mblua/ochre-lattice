@@ -1,4 +1,4 @@
-// Plutus data codecs for Ochre Grants. Browser-safe (no Node imports).
+// Plutus data codecs for Salaria. Browser-safe (no Node imports).
 //
 // Encoders mirror the Aiken types in on-chain/lib/ochre/types.ak and the
 // library types (contracts_library/vesting/types, settings/types).

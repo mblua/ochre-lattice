@@ -1,4 +1,4 @@
-// Ochre Grants off-chain client. Browser-safe: no Node-only imports, so a
+// Salaria off-chain client. Browser-safe: no Node-only imports, so a
 // frontend can import it next to a CIP-30 wallet. Node helpers (env, mnemonic
 // wallets) live in ./node.ts.
 //
