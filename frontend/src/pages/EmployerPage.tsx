@@ -71,7 +71,7 @@ export function EmployerPage() {
     <section aria-labelledby="employer-h">
       <h2 id="employer-h">Create grants</h2>
       <p className="lead">
-        Lock ADA (and optionally a token) for up to {MAX_GRANTS_PER_TX} people in one transaction. Each grant carries an Ochre receipt NFT
+        Lock ADA (and optionally a token) for up to {MAX_GRANTS_PER_TX} people in one transaction. Each grant carries a Salaria receipt NFT
         that proves it was created and paid for here.
       </p>
       <NeedWallet>

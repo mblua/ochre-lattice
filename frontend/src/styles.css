@@ -54,6 +54,9 @@ a { color: var(--ochre); }
 .app-header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; padding: 16px 0; border-bottom: 1px solid var(--line); }
 .brand { display: flex; gap: 10px; align-items: center; }
 .logo { color: var(--ochre); font-size: 1.4rem; }
+.module { font-weight: 400; color: var(--muted); }
+.tagline { display: none; }
+@media (min-width: 720px) { .tagline { display: inline; } }
 .wallet-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .wallet-chip { display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; border: 1px solid var(--line); border-radius: 999px; background: var(--card); }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); }

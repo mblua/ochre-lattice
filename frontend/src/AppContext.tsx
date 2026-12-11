@@ -65,7 +65,7 @@ export function AppProvider({ config, children }: { config: AppConfig; children:
   if (apiError) {
     return (
       <main className="fatal" role="alert">
-        <h1>Ochre Grants cannot connect to {config.network}</h1>
+        <h1>Salaria cannot connect to {config.network}</h1>
         <p>{apiError}</p>
         <p>Check frontend/.env.local against frontend/.env.example.</p>
       </main>

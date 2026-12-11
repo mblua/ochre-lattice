@@ -35,7 +35,10 @@ export function App() {
       <header className="app-header">
         <div className="brand">
           <span className="logo" aria-hidden="true">◆</span>
-          <h1>Ochre Grants</h1>
+          <h1>
+            Salaria <span className="module">Grants</span>
+          </h1>
+          <span className="tagline muted small">On-chain payroll for Cardano teams</span>
           <span className="badge badge-net">Preprod</span>
           {api.mode === "mock" && <span className="badge badge-mock" title="VITE_API_MODE=mock: demo data, nothing is sent on chain">Mock data</span>}
         </div>

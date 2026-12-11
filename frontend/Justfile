@@ -1,4 +1,4 @@
-# Frontend component (Vite + React + MeshJS) — Ochre Grants dApp
+# Frontend component (Vite + React + MeshJS) — Salaria dApp (Grants module)
 # Part of ochre-lattice. Preprod only.
 #
 #   just -f frontend/Justfile dev     # run the app at http://localhost:5173
