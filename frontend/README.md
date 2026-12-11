@@ -38,13 +38,17 @@ In a multi-address wallet, grants are found for every address the wallet reports
 
 ## Hosted build (public site)
 
-Every `VITE_*` value ends up in the bundle, so a site other people load must not contain a Blockfrost key. Build it keyless with Koios:
+Every `VITE_*` value ends up in the bundle, so a site other people load must not contain any provider key. Build it with:
 
 ```bash
-VITE_API_MODE=live VITE_PROVIDER=koios VITE_BLOCKFROST_PROJECT_ID= just -f frontend/Justfile build   # static files in frontend/dist
+just -f frontend/Justfile build-hosted    # static files in frontend/dist
 ```
 
-The build prints a warning when a Blockfrost key would be bundled.
+This forces keyless Koios on preprod (`VITE_PROVIDER=koios`, `VITE_API_MODE=live`, `VITE_NETWORK=preprod`). It **fails**:
+- if `VITE_BLOCKFROST_PROJECT_ID` or `VITE_KOIOS_TOKEN` is set, either in the environment or in any `frontend/.env*` file (`.env.local` included);
+- if `dist/` contains a key-like string (`preprod|preview|mainnet` + 32 characters) after the build.
+
+Upload `frontend/dist` only after it succeeds. A normal `just -f frontend/Justfile build` also prints a warning when it bundles a Blockfrost key.
 
 ## Other commands
 
