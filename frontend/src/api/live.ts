@@ -18,12 +18,26 @@ import type { ConnectedWallet } from "../wallet/cip30";
 import type { Grant, GrantInput, OchreApi } from "./types";
 import { CONFIRM_TIMEOUT_MS, MAX_GRANTS_PER_TX, TxNotConfirmedError } from "./types";
 import { grantProblems } from "./validate";
-import { koiosMintTxOf } from "./koios";
+import { KOIOS_PROXY_PATH, koiosMintTxOf } from "./koios";
+
+// Mesh needs an absolute URL. Only local Vite dev/preview serves this proxy.
+function koiosProxyUrl(): string | undefined {
+  const loc = globalThis.location;
+  if (loc && ["localhost", "127.0.0.1", "[::1]"].includes(loc.hostname)) {
+    return loc.origin + KOIOS_PROXY_PATH;
+  }
+}
 
 export function createProvider(cfg: AppConfig): BlockfrostProvider | KoiosProvider {
   if (cfg.provider === "blockfrost") {
     if (!cfg.blockfrostProjectId) throw new Error("Set VITE_BLOCKFROST_PROJECT_ID in frontend/.env.local");
     return new BlockfrostProvider(cfg.blockfrostProjectId);
+  }
+  const proxy = koiosProxyUrl();
+  if (proxy) {
+    // Mesh 2.0.1 accepts a token with a custom URL but only declares the URL argument.
+    const LocalKoios: new (url: string, token?: string) => KoiosProvider = KoiosProvider;
+    return new LocalKoios(proxy, cfg.koiosToken || undefined);
   }
   // Mesh sends "Authorization: Bearer <token>" for any string, even "": pass no token when empty.
   return cfg.koiosToken ? new KoiosProvider("preprod", cfg.koiosToken) : new KoiosProvider("preprod", undefined as unknown as string);
@@ -198,7 +212,7 @@ export function createLiveApi(cfg: AppConfig): OchreApi {
     network: cfg.network,
     deployment: findDeployment(cfg.network),
     // Receipt provenance (audit M-3/L-7): the default lookup is Blockfrost-style; Koios needs its own.
-    mintTxOf: cfg.provider === "koios" ? koiosMintTxOf({ token: cfg.koiosToken || undefined }) : undefined,
+    mintTxOf: cfg.provider === "koios" ? koiosMintTxOf({ baseUrl: koiosProxyUrl(), token: cfg.koiosToken || undefined }) : undefined,
   });
   return createLiveApiFromClient(client);
 }

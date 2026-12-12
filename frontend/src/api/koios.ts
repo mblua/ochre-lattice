@@ -10,6 +10,8 @@
  */
 export const KOIOS_PREPROD_URL = "https://preprod.koios.rest/api/v1";
 
+export const KOIOS_PROXY_PATH = "/koios";
+
 const UNIT = /^[0-9a-f]{56}(?:[0-9a-f]{2}){0,32}$/;
 const HASH = /^[0-9a-f]{64}$/;
 
