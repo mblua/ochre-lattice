@@ -68,16 +68,22 @@ export function toClientInput(g: GrantInput): ClientGrantInput {
 
 export function fromClientGrant(g: ClientGrant): Grant {
   const { datum } = g;
+  const assets = g.assets.map((a) =>
+    a.unit === "lovelace"
+      ? { policyId: "", assetName: "", total: a.total, locked: a.locked }
+      : { policyId: a.unit.slice(0, 56), assetName: a.unit.slice(56), total: a.total, locked: a.locked },
+  );
+  // The client lists only scheduled units. Token-only outputs also hold ADA.
+  if (!assets.some((a) => !a.policyId)) {
+    const ada = g.utxo.output.amount.find((a) => a.unit === "lovelace");
+    if (ada) assets.unshift({ policyId: "", assetName: "", total: 0n, locked: BigInt(ada.quantity) });
+  }
   return {
     receiptUnit: g.receiptUnit,
     utxo: { txHash: g.utxo.input.txHash, outputIndex: g.utxo.input.outputIndex },
     beneficiaryKeyHash: datum.beneficiary.hash,
     lockerKeyHash: datum.locker.hash,
-    assets: g.assets.map((a) =>
-      a.unit === "lovelace"
-        ? { policyId: "", assetName: "", total: a.total, locked: a.locked }
-        : { policyId: a.unit.slice(0, 56), assetName: a.unit.slice(56), total: a.total, locked: a.locked },
-    ),
+    assets,
     startMs: datum.startTime,
     endMs: datum.endTime,
     recoveryMs: datum.recoveryTime,

@@ -1,4 +1,5 @@
 import { vestedQuantity } from "@contracts-library/meshjs";
+import { GRANT_MIN_LOVELACE } from "./fee";
 
 /** One asset of a grant: original total and what is still locked now. */
 export interface GrantAsset {
@@ -6,22 +7,35 @@ export interface GrantAsset {
   policyId: string;
   /** Asset name (hex), "" for ADA. */
   assetName: string;
-  /** Original total from the datum. */
+  /** Original scheduled total, zero for unscheduled ADA on a token-only grant. */
   total: bigint;
-  /** Quantity still locked at the script (total minus what was claimed). */
+  /** Current output balance, including any minimum ADA top-up. */
   locked: bigint;
 }
 
-/**
- * What the beneficiary can claim right now for one asset:
- * vested(now) - alreadyClaimed, where alreadyClaimed = total - locked.
- * Uses the library's `vestedQuantity`, which mirrors the on-chain math.
- */
-export function claimableNow(a: GrantAsset, startMs: number, endMs: number, nowMs: number): bigint {
-  const vested = vestedQuantity(a.total, startMs, endMs, nowMs);
-  const claimed = a.total - a.locked;
-  const c = vested - claimed;
-  return c > 0n ? c : 0n;
+// OchreClient.claim sets the transaction lower bound one minute in the past.
+export const CLAIM_DELAY_MS = 60_000;
+
+const positive = (value: bigint) => value > 0n ? value : 0n;
+
+/** Preview claimParts, before fees. The receipt keeps a continuation open until
+ * the lower bound reaches the end, even on a token-only grant. The app leaves
+ * at least GRANT_MIN_LOVELACE there, beyond what the validator may require. */
+export function claimAmounts(a: GrantAsset, startMs: number, endMs: number, nowMs: number) {
+  const validFrom = nowMs - CLAIM_DELAY_MS;
+  const unvested = a.total - vestedQuantity(a.total, startMs, endMs, validFrom);
+  const floor = !a.policyId && validFrom < endMs ? GRANT_MIN_LOVELACE : 0n;
+  const remaining = unvested > floor ? unvested : floor;
+  const extra = positive(a.locked - a.total);
+  const released = positive(a.locked - remaining);
+  const releasedExtra = released < extra ? released : extra;
+  return {
+    claimed: positive(a.total - a.locked),
+    claimable: released - releasedExtra,
+    extra,
+    releasedExtra,
+    remaining,
+  };
 }
 
 export function vestedNow(a: GrantAsset, startMs: number, endMs: number, nowMs: number): bigint {

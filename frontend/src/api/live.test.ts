@@ -98,6 +98,12 @@ describe("mapping to/from the off-chain client", () => {
     ]);
     expect(g.beneficiaryAddress).toBeUndefined();
   });
+  it("retains actual unscheduled lovelace on a token-only output", () => {
+    const raw = rawGrant();
+    raw.assets = raw.assets.slice(1);
+    raw.utxo.output = { address: "test", amount: [{ unit: "lovelace", quantity: "2100000" }] };
+    expect(fromClientGrant(raw).assets[0]).toEqual({ policyId: "", assetName: "", total: 0n, locked: 2_100_000n });
+  });
   it("our fee math equals the off-chain computeFee", () => {
     const cfg = { feeBps: 20, flatFeeLovelace: 5_000_000n, treasury: "t" };
     for (const totals of [[100_000_000n], [2499n, 2499n, 2499n], [0n], [1n, 7_777_777n]]) {
