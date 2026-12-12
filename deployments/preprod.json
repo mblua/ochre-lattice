@@ -1,0 +1,30 @@
+{
+  "network": "preprod",
+  "networkId": 0,
+  "library": {
+    "aiken": "input-output-hk/contracts-library-aiken@v0.2.0",
+    "meshjs": "@contracts-library/meshjs@0.2.0",
+    "aikenCommit": "14845802e638f57c1a241a667fcc3fda1ba042fe"
+  },
+  "vesting": {
+    "scriptHash": "22de5b9b3db7c2e9f7cef943d5c8a6e667193114328c9676276a8bb1",
+    "address": "addr_test1wq3dukum8kmu960hemu584wg5mnxwxf3zsege9nkya4ghvg0mmkaq"
+  },
+  "settings": {
+    "policyId": "c72364916067d66ba6f4f35c158ac3d6a4f17bd6185c3098d2840667",
+    "tokenName": "73657474696e6773",
+    "address": "addr_test1wrrjxey3vpnav6ax7ne4c9v2c0t2futm6cv9cvyc62zqvecx0v2d6",
+    "seed": {
+      "txHash": "1c1052549504df5e41f476b4b6e25f6f799799f1fba32817d6209fe0cf6bf691",
+      "outputIndex": 0
+    },
+    "adminKeyHash": "c67d19d10ff27a0cf556e87cf5f449d14de68d5a3168bcd6a3769520",
+    "applyDelayMs": 86400000,
+    "launchTxHash": "91fdf16a78b3f1896f48dacb721e671224f6082811013974fc82b0e43d3c252c"
+  },
+  "receipt": {
+    "policyId": "5b88fc8f68766aa1a20a8621cf1327ad95b0409ea34ea88de1fa35c4",
+    "lovelaceCap": 5000000,
+    "minRecoveryGapMs": 2592000000
+  }
+}
