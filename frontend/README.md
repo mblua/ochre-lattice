@@ -21,6 +21,8 @@ With no `.env.local`, the app starts in **mock mode** (demo data, nothing sent o
 
 Set `VITE_API_MODE=live` for real preprod transactions. Use a CIP-30 wallet (Eternl, Lace, …) switched to **preprod**. The app refuses mainnet. Live mode reads the deployed script ids from `deployments/preprod.json` and uses the off-chain client (`off-chain/`, linked as `ochre-lattice-off-chain`).
 
+For keyless preprod, set `VITE_PROVIDER=koios` and `VITE_API_MODE=live`, leaving both provider keys empty. On `localhost`, `127.0.0.1` or `[::1]`, use Vite dev or preview. It forwards `/koios` requests to Koios preprod because direct browser requests can fail CORS checks. Other hosts still contact Koios directly and require it to allow their origin.
+
 In a multi-address wallet, grants are found for every address the wallet reports. Employers should still paste the beneficiary's main receive address.
 
 ### Environment (`frontend/.env.local`, gitignored)

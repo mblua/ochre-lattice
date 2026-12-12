@@ -1,8 +1,9 @@
 import { defineConfig } from "vitest/config";
-import { loadEnv, type Plugin } from "vite";
+import { loadEnv, type Plugin, type ProxyOptions } from "vite";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { findLeakedKeys, HOSTED_ENV, hostedEnvProblems, maskKey } from "./hosted-guard.ts";
+import { KOIOS_PREPROD_URL, KOIOS_PROXY_PATH } from "./src/api/koios.ts";
 import react from "@vitejs/plugin-react";
 import wasm from "vite-plugin-wasm";
 import { nodePolyfills } from "vite-plugin-node-polyfills";
@@ -68,6 +69,29 @@ function hostedGuard(): Plugin {
   };
 }
 
+// Koios can omit CORS headers on successful POSTs. Preview inherits server.proxy.
+const koiosProxy: ProxyOptions = {
+  target: KOIOS_PREPROD_URL,
+  changeOrigin: true,
+  rewrite: (url) => url.slice(KOIOS_PROXY_PATH.length),
+  bypass(req) {
+    const path = req.url?.slice(KOIOS_PROXY_PATH.length) ?? "";
+    const read = req.method === "GET" && /^\/(tip|epoch_params\?_epoch_no=\d+)$/.test(path);
+    const post = req.method === "POST" && /^\/(address_info|asset_info|tx_info|tx_cbor|block_info|ogmios|submittx)$/.test(path);
+    if (!read && !post) return false;
+    const { origin, host, authorization } = req.headers;
+    if (origin && origin !== `http://${host}` && origin !== `https://${host}`) return false;
+
+    // Never relay local cookies or Mesh's "Bearer undefined" for a keyless URL.
+    for (const name of Object.keys(req.headers)) {
+      if (!["host", "accept", "content-type", "content-length"].includes(name)) delete req.headers[name];
+    }
+    if (authorization?.startsWith("Bearer ") && authorization !== "Bearer undefined") {
+      req.headers.authorization = authorization;
+    }
+  },
+};
+
 export default defineConfig({
   plugins: [
     hostedGuard(),
@@ -80,7 +104,7 @@ export default defineConfig({
   // node_modules: dedupe so the bundle has one copy of Mesh.
   resolve: { dedupe: ["@meshsdk/core", "@meshsdk/core-cst", "@contracts-library/meshjs"] },
   // Dev server may read ../deployments/*.json and the linked ../off-chain.
-  server: { port: 5173, fs: { allow: [".."] } },
+  server: { port: 5173, proxy: { [KOIOS_PROXY_PATH]: koiosProxy }, fs: { allow: [".."] } },
   build: { target: "es2022", chunkSizeWarningLimit: 6000 },
   test: {
     environment: "node",
