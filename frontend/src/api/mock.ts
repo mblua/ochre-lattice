@@ -3,8 +3,8 @@
  * Lets the screens be built and tested before the on-chain API exists.
  * Like the real API, it only ever returns receipt-backed grants.
  */
-import { computeFee, type FeeSettings } from "../lib/fee";
-import { claimableNow, type GrantAsset } from "../lib/vesting";
+import { computeFee, GRANT_MIN_LOVELACE, type FeeSettings } from "../lib/fee";
+import { claimAmounts, type GrantAsset } from "../lib/vesting";
 import { addressFromKeyHash } from "../wallet/address";
 import type { ConnectedWallet } from "../wallet/cip30";
 import { paymentKeyHash } from "../wallet/address";
@@ -44,7 +44,8 @@ export function createMockApi(opts: MockOptions = {}): OchreApi {
 
   function addGrant(input: GrantInput, lockerKeyHash: string, txHash: string, index: number): Grant {
     const assets: GrantAsset[] = [];
-    if (input.adaLovelace > 0n) assets.push({ policyId: "", assetName: "", total: input.adaLovelace, locked: input.adaLovelace });
+    const locked = input.adaLovelace < GRANT_MIN_LOVELACE ? GRANT_MIN_LOVELACE : input.adaLovelace;
+    assets.push({ policyId: "", assetName: "", total: input.adaLovelace, locked });
     if (input.token) {
       const { policyId, assetName, quantity } = input.token;
       assets.push({ policyId, assetName, total: quantity, locked: quantity });
@@ -131,11 +132,11 @@ export function createMockApi(opts: MockOptions = {}): OchreApi {
       if (!g) throw new Error("Grant not found");
       if (!wallet.keyHashes.includes(g.beneficiaryKeyHash)) throw new Error("Only the beneficiary can claim this grant");
       const t = now();
-      const amounts = g.assets.map((a) => claimableNow(a, g.startMs, g.endMs, t));
-      if (amounts.every((x) => x === 0n)) throw new Error("Nothing to claim yet");
+      const amounts = g.assets.map((a) => claimAmounts(a, g.startMs, g.endMs, t));
+      if (amounts.every((x) => x.claimable === 0n)) throw new Error("Nothing to claim yet");
       await sleep(latency);
       const txHash = randomHex(32);
-      g.assets.forEach((a, i) => (a.locked -= amounts[i]));
+      g.assets.forEach((a, i) => (a.locked = amounts[i].remaining));
       g.utxo = { txHash, outputIndex: 0 };
       return { txHash };
     },

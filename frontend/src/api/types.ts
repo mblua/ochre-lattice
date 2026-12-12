@@ -39,7 +39,7 @@ export interface Grant {
   /** Known only when this app created the grant (mock); on chain only the key hash is stored. */
   beneficiaryAddress?: string;
   lockerKeyHash: string;
-  /** Scheduled assets, WITHOUT the receipt NFT (which is also in the bundle). */
+  /** Scheduled assets and any unscheduled ADA, excluding the receipt NFT. */
   assets: GrantAsset[];
   startMs: number;
   endMs: number;

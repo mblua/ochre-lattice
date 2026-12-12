@@ -2,14 +2,15 @@ import { useApp } from "../AppContext";
 import type { Grant } from "../api/types";
 import { amount, assetLabel, NeedWallet, Progress, TxLink } from "../components/common";
 import { useAsync, useNow, useTx } from "../hooks";
-import { formatTime, shorten } from "../lib/format";
-import { claimableNow, grantStatus, scheduleProgress, STATUS_LABEL, vestedNow } from "../lib/vesting";
+import { GRANT_MIN_LOVELACE } from "../lib/fee";
+import { formatAda, formatTime, shorten } from "../lib/format";
+import { CLAIM_DELAY_MS, claimAmounts, grantStatus, scheduleProgress, STATUS_LABEL, vestedNow } from "../lib/vesting";
 
 export function BeneficiaryPage() {
   return (
     <section aria-labelledby="ben-h">
       <h2 id="ben-h">My grants</h2>
-      <p className="lead">Grants paid to your wallet. The vested amount grows every second; claim whenever you like.</p>
+      <p className="lead">“Vested” follows the schedule. “Claimable now” estimates what the app can release before fees, using a one-minute delay.</p>
       <NeedWallet>
         <GrantList />
       </NeedWallet>
@@ -39,11 +40,14 @@ function GrantCard({ grant: g, onClaimed }: { grant: Grant; onClaimed: () => voi
   const tx = useTx(api.awaitConfirmation, onClaimed);
 
   const status = grantStatus(g, now);
-  const claimable = g.assets.map((a) => claimableNow(a, g.startMs, g.endMs, now));
-  const canClaim = claimable.some((c) => c > 0n);
+  const rows = g.assets.map((asset) => ({ asset, ...claimAmounts(asset, g.startMs, g.endMs, now) }));
+  const ada = rows.find(({ asset }) => !asset.policyId);
+  const canClaim = rows.some((row) => row.claimable > 0n);
+  const finalAt = g.endMs + CLAIM_DELAY_MS;
+  const partial = now < finalAt && status !== "closed";
 
   function claim() {
-    if (wallet && !tx.busy) void tx.run(() => api.claim(wallet, g));
+    if (wallet && canClaim && !tx.busy) void tx.run(() => api.claim(wallet, g));
   }
 
   return (
@@ -56,11 +60,11 @@ function GrantCard({ grant: g, onClaimed }: { grant: Grant; onClaimed: () => voi
         {formatTime(g.startMs)} → {formatTime(g.endMs)}
       </p>
       <Progress value={scheduleProgress(g.startMs, g.endMs, now)} label="Vesting schedule progress" />
-      {status === "not-started" && <p className="muted small">Vesting starts {formatTime(g.startMs)}. Nothing can be claimed before then.</p>}
+      {status === "not-started" && <p className="muted small">Vesting starts {formatTime(g.startMs)}. Scheduled funds become available after vesting starts.</p>}
       {status === "fully-vested" && (
         <p className="notice">
-          Vesting has ended: everything left is yours to claim. From {formatTime(g.recoveryMs)} the employer may take back what you have not
-          claimed.
+          {partial ? `The final claim opens at ${formatTime(finalAt)}.` : "You can now claim the full balance."} From{" "}
+          {formatTime(g.recoveryMs)} the employer may recover any funds left.
         </p>
       )}
       {status === "recoverable" && (
@@ -78,17 +82,32 @@ function GrantCard({ grant: g, onClaimed }: { grant: Grant; onClaimed: () => voi
           </tr>
         </thead>
         <tbody>
-          {g.assets.map((a, i) => (
+          {rows.filter(({ asset }) => asset.total > 0n).map(({ asset: a, claimed, claimable }) => (
             <tr key={a.policyId + a.assetName}>
               <th scope="row">{assetLabel(a)}</th>
               <td>{amount(a, a.total)}</td>
               <td>{amount(a, vestedNow(a, g.startMs, g.endMs, now))}</td>
-              <td>{amount(a, a.total - a.locked)}</td>
-              <td className="strong">{amount(a, claimable[i])}</td>
+              <td>{amount(a, claimed)}</td>
+              <td className="strong">{amount(a, claimable)}</td>
             </tr>
           ))}
         </tbody>
       </table>
+      {ada && partial && ada.remaining === GRANT_MIN_LOVELACE && (
+        <p className="muted small">
+          This app keeps at least {formatAda(GRANT_MIN_LOVELACE)} ₳ in the grant until the final claim at {formatTime(finalAt)}.
+          {canClaim && ada.asset.locked < ada.remaining &&
+            ` Your wallet would add ${formatAda(ada.remaining - ada.asset.locked)} ₳ for this partial claim.`}
+        </p>
+      )}
+      {ada && ada.extra > 0n && (
+        <p className="muted small">
+          The grant holds {formatAda(ada.extra)} ₳ beyond the schedule.{" "}
+          {ada.releasedExtra > 0n
+            ? `The next claim also releases ${formatAda(ada.releasedExtra)} ₳ before fees.`
+            : "The extra ADA stays in the grant until the final claim."}
+        </p>
+      )}
       <div className="row">
         <button type="button" className="btn btn-primary" disabled={!canClaim || tx.busy} onClick={claim}>
           {tx.phase === "signing" ? "Waiting for your wallet…" : tx.phase === "confirming" ? "Waiting for the block…" : "Claim vested amount"}

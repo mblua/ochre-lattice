@@ -67,11 +67,31 @@ describe("mock api", () => {
     expect(mine).toHaveLength(2);
 
     await expect(api.claim(ben, mine[0])).rejects.toThrow(/Nothing to claim/);
-    now = T + 5_400_000; // halfway through the schedule
+    now = T + 5_460_000; // claim lower bound halfway through the schedule
     await api.claim(ben, mine[0]);
     const after = (await api.listGrantsByReceipt(employer)).find((g) => g.receiptUnit === mine[0].receiptUnit)!;
     expect(after.assets[0].locked).toBe(50_000_000n);
     await expect(api.claim(employer, after)).rejects.toThrow(/Only the beneficiary/);
+  });
+  it("keeps a small ADA top-up through a partial token claim and releases it on close", async () => {
+    let now = T;
+    const api = createMockApi({ now: () => now, latencyMs: 0 });
+    const wallet = demoWallet();
+    const input = grant({
+      beneficiaryAddress: wallet.address,
+      adaLovelace: 2_000_000n,
+      token: { policyId: "cd".repeat(28), assetName: "01", quantity: 10n },
+    });
+    await api.createGrants(wallet, [input]);
+    const current = async () => (await api.listGrantsByReceipt(wallet))[0];
+    expect((await current()).assets[0]).toMatchObject({ total: 2_000_000n, locked: 3_000_000n });
+    now = T + 5_460_000;
+    await api.claim(wallet, await current());
+    expect((await current()).assets.map((a) => a.locked)).toEqual([3_000_000n, 5n]);
+    await expect(api.claim(wallet, await current())).rejects.toThrow(/Nothing to claim/);
+    now = input.endMs + 60_000;
+    await api.claim(wallet, await current());
+    expect((await current()).assets.map((a) => a.locked)).toEqual([0n, 0n]);
   });
   it("rejects too many grants", async () => {
     const api = createMockApi({ now: () => T, latencyMs: 0 });

@@ -98,7 +98,7 @@ function EmployerForm() {
     return computeFee(totals, fees.data.current);
   }, [parsed, fees.data]);
 
-  // What actually gets locked: ADA below the floor is topped up; token-only grants hold the floor too.
+  // Estimate token-only outputs. The builder calculates their actual minimum.
   const lockedLovelace = parsed.reduce((s, p) => {
     const ada = p.input?.adaLovelace ?? 0n;
     return s + (ada < GRANT_MIN_LOVELACE ? GRANT_MIN_LOVELACE : ada);
@@ -152,17 +152,17 @@ function EmployerForm() {
               </dt>
               <dd>{formatAda(fee.flatPart)} ₳</dd>
               <dt>
-                {formatBps(fees.data.current.feeBps)} of {formatAda(fee.adaLocked)} ₳ locked
+                {formatBps(fees.data.current.feeBps)} of {formatAda(fee.adaLocked)} ₳ scheduled
               </dt>
               <dd>{formatAda(fee.percentPart)} ₳</dd>
               <dt className="strong">Protocol fee</dt>
               <dd className="strong">{formatAda(fee.total)} ₳</dd>
-              <dt>Total leaving your wallet</dt>
+              <dt>Estimated wallet cost</dt>
               <dd>{formatAda(fee.total + lockedLovelace)} ₳ + network fee</dd>
             </dl>
             <p className="muted small">
-              Token amounts are not priced: token-only grants pay the flat fee. A grant locks at least {formatAda(GRANT_MIN_LOVELACE)} ₳ (the
-              minimum a UTxO needs); token-only grants also lock that minimum.
+              Grants with scheduled ADA lock at least {formatAda(GRANT_MIN_LOVELACE)} ₳. Token-only grants pay the flat fee and lock a
+              network minimum estimated here at {formatAda(GRANT_MIN_LOVELACE)} ₳. Extra ADA is outside the vesting schedule.
             </p>
             {fees.data.next && fees.data.nextApplyMs !== null && (
               <p className="notice">
