@@ -58,12 +58,12 @@ just test-integration
 
 ## Network
 
-The active network is controlled by a single variable — `CARDANO_NETWORK` in [`.env`](.env) — which every component reads at runtime. This project is generated for **preview**:
+The active network is controlled by a single variable — `CARDANO_NETWORK` in [`.env`](.env) — which every component reads at runtime. This project runs on **preprod**, where it is deployed (see [Preprod deployment](#preprod-deployment)):
 
 ```bash
-CARDANO_NETWORK=preview
+CARDANO_NETWORK=preprod
 ```
-To target a different network, edit that one line to `preview`, `preprod`, or `mainnet` and re-run your component's `just` task. Public networks also require a [Demeter](https://demeter.run) API key for that network (`DEMETER_API_KEY`) — set it alongside `CARDANO_NETWORK` in `.env`.
+To target a different network, edit that one line to `preview` or `preprod` and re-run your component's `just` task. Public networks also require a [Demeter](https://demeter.run) API key for that network (`DEMETER_API_KEY`). Keep the key out of the tracked root `.env`: put it in `off-chain/.env` (gitignored, see `off-chain/.env.example`). A local devnet always wins: when `INDEXER_URL` is set in `.env`, the off-chain code talks to the devnet whatever `CARDANO_NETWORK` says.
 
 ## Preprod deployment
 
