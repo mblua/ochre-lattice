@@ -155,6 +155,48 @@ describe("live api over a fake client", () => {
     expect(raw.findGrant).toHaveBeenCalledOnce();
     expect(raw.claim.mock.calls[1][1].utxo.input.txHash).toBe("bb".repeat(32));
   });
+  it("rejects a spent input even if a lagging list restores it to the cache", async () => {
+    const { client, raw, tx } = fakeClient();
+    const api = createLiveApiFromClient(client);
+    const beneficiary = wallet(BEN_KEY);
+    const [grant] = await api.listGrantsForBeneficiary(beneficiary);
+    const { txHash } = await api.claim(beneficiary, grant);
+    await api.awaitConfirmation(txHash);
+    const [stale] = await api.listGrantsForBeneficiary(beneficiary);
+    await expect(api.claim(beneficiary, stale)).rejects.toThrow(/already submitted/);
+    expect(tx.sign).toHaveBeenCalledOnce();
+    raw.listGrants.mockResolvedValueOnce([rawGrant(txHash)]);
+    const [continuation] = await api.listGrantsForBeneficiary(beneficiary);
+    await api.claim(beneficiary, continuation);
+    expect(raw.claim.mock.calls[1][1].utxo.input).toEqual(continuation.utxo);
+  });
+  it("allows a cancelled signature to retry and guards the input during signing", async () => {
+    const { client, tx } = fakeClient();
+    const api = createLiveApiFromClient(client);
+    const beneficiary = wallet(BEN_KEY);
+    const [grant] = await api.listGrantsForBeneficiary(beneficiary);
+    tx.sign.mockRejectedValueOnce({ code: 2 });
+    const cancelled = api.claim(beneficiary, grant);
+    await expect(api.claim(beneficiary, grant)).rejects.toThrow(/already submitted/);
+    await expect(cancelled).rejects.toThrow(/declined/);
+    await api.claim(beneficiary, grant);
+    expect(tx.sign).toHaveBeenCalledTimes(2);
+    expect(tx.submit).toHaveBeenCalledOnce();
+  });
+  it("keeps an uncertain submission guarded until a script failure releases the input", async () => {
+    const { client, tx } = fakeClient();
+    const api = createLiveApiFromClient(client);
+    const beneficiary = wallet(BEN_KEY);
+    const [grant] = await api.listGrantsForBeneficiary(beneficiary);
+    const { txHash } = await api.claim(beneficiary, grant);
+    tx.awaitInclusion.mockRejectedValueOnce({ code: "CONFIRM_TIMEOUT" }).mockRejectedValueOnce({ code: "SCRIPT_FAILED" });
+    await expect(api.awaitConfirmation(txHash)).rejects.toBeInstanceOf(TxNotConfirmedError);
+    const [same] = await api.listGrantsForBeneficiary(beneficiary);
+    await expect(api.claim(beneficiary, same)).rejects.toThrow(/already submitted/);
+    await expect(api.awaitConfirmation(txHash)).rejects.toThrow(/collateral/);
+    await api.claim(beneficiary, same);
+    expect(tx.submit).toHaveBeenCalledTimes(2);
+  });
   it("lists by every wallet key (multi-address wallets), with one scan", async () => {
     const { client, raw } = fakeClient();
     const api = createLiveApiFromClient(client);

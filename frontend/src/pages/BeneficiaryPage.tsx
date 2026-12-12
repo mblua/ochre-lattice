@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import { useApp } from "../AppContext";
 import type { Grant } from "../api/types";
 import { amount, assetLabel, NeedWallet, Progress, TxLink } from "../components/common";
@@ -7,12 +8,13 @@ import { formatAda, formatTime, shorten } from "../lib/format";
 import { CLAIM_DELAY_MS, claimAmounts, grantStatus, scheduleProgress, STATUS_LABEL, vestedNow } from "../lib/vesting";
 
 export function BeneficiaryPage() {
+  const { wallet } = useApp();
   return (
     <section aria-labelledby="ben-h">
       <h2 id="ben-h">My grants</h2>
       <p className="lead">“Vested” follows the schedule. “Claimable now” estimates what the app can release before fees, using a one-minute delay.</p>
       <NeedWallet>
-        <GrantList />
+        <GrantList key={wallet?.keyHash} />
       </NeedWallet>
     </section>
   );
@@ -21,28 +23,56 @@ export function BeneficiaryPage() {
 function GrantList() {
   const { api, wallet } = useApp();
   const grants = useAsync(wallet ? () => api.listGrantsForBeneficiary(wallet) : null, [api, wallet]);
-  if (grants.loading && !grants.data) return <p className="muted">Loading grants…</p>;
-  if (grants.error) return <p className="error">Could not load grants: {grants.error}</p>;
-  if (!grants.data?.length) return <p className="card muted">No grants for this wallet yet.</p>;
+  const [spent, setSpent] = useState<Set<string>>(() => new Set());
+  const [retries, setRetries] = useState(0);
+  const stale = grants.data?.some((g) => spent.has(outputId(g)));
+  const { loading, error, reload } = grants;
+
+  // Inclusion can precede the provider's address update. Only retry reads.
+  useEffect(() => {
+    if (!stale || loading || error || retries === 0) return;
+    const timer = setTimeout(() => {
+      setRetries((n) => n - 1);
+      reload();
+    }, 2000);
+    return () => clearTimeout(timer);
+  }, [stale, loading, error, reload, retries]);
+
+  function confirmed(g: Grant) {
+    setSpent((previous) => new Set(previous).add(outputId(g)));
+    setRetries(3);
+    reload();
+  }
+
   return (
     <div className="stack">
-      {grants.data.map((g) => (
-        <GrantCard key={g.receiptUnit} grant={g} onClaimed={grants.reload} />
+      <div className="row">
+        <button type="button" className="btn btn-small" onClick={reload}>Refresh grants</button>
+        {error && <p role="alert" className="error">Could not load grants: {error}</p>}
+        {!error && stale && <p role="status">Claim confirmed. Balances are out of date. {retries || loading ? "Checking again…" : "Refresh grants to check again."}</p>}
+        {!error && !stale && loading && <p role="status" className="muted">Loading grants…</p>}
+      </div>
+      {!error && !loading && !grants.data?.length && <p className="card muted">No grants for this wallet yet.</p>}
+      {grants.data?.map((g) => (
+        <GrantCard key={g.receiptUnit} grant={g} spent={spent.has(outputId(g))} onClaimed={() => confirmed(g)} />
       ))}
     </div>
   );
 }
 
-function GrantCard({ grant: g, onClaimed }: { grant: Grant; onClaimed: () => void }) {
+function outputId(g: Grant) {
+  return `${g.utxo.txHash}#${g.utxo.outputIndex}`;
+}
+
+function GrantCard({ grant: g, spent, onClaimed }: { grant: Grant; spent: boolean; onClaimed: () => void }) {
   const { api, wallet } = useApp();
   const now = useNow(1000);
-  // Reload the list only once the claim is in a block, so it never shows the spent UTxO.
   const tx = useTx(api.awaitConfirmation, onClaimed);
 
   const status = grantStatus(g, now);
   const rows = g.assets.map((asset) => ({ asset, ...claimAmounts(asset, g.startMs, g.endMs, now) }));
   const ada = rows.find(({ asset }) => !asset.policyId);
-  const canClaim = rows.some((row) => row.claimable > 0n);
+  const canClaim = !spent && rows.some((row) => row.claimable > 0n);
   const finalAt = g.endMs + CLAIM_DELAY_MS;
   const partial = now < finalAt && status !== "closed";
 
