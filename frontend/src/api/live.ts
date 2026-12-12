@@ -124,7 +124,9 @@ export function createLiveApiFromClient(client: ClientLike): OchreApi {
   /** Last raw grants seen, by receipt unit, so a claim uses the UTxO the user saw. */
   const seen = new Map<string, ClientGrant>();
   /** Submitted txs, kept until confirmed, so the UI can wait for them. */
-  const pending = new Map<string, { awaitInclusion(o?: { timeoutMs?: number }): Promise<unknown> }>();
+  const pending = new Map<string, { tx: { awaitInclusion(o?: { timeoutMs?: number }): Promise<unknown> }; input?: string }>();
+  // A lagging scan (including on another tab) can repopulate the cache after submit.
+  const submittedInputs = new Set<string>();
   const remember = (gs: ClientGrant[]) => {
     for (const g of gs) seen.set(g.receiptUnit, g);
     return gs.map(fromClientGrant);
@@ -152,7 +154,7 @@ export function createLiveApiFromClient(client: ClientLike): OchreApi {
         const { tx, receiptUnits, fee } = await client.createGrants(api, inputs.map(toClientInput), { nowMs: now });
         await tx.sign();
         await tx.submit();
-        pending.set(tx.txHash, tx);
+        pending.set(tx.txHash, { tx });
         return { txHash: tx.txHash, receiptUnits, feeLovelace: fee };
       } catch (e) {
         throw walletError(e);
@@ -174,15 +176,16 @@ export function createLiveApiFromClient(client: ClientLike): OchreApi {
     },
 
     async awaitConfirmation(txHash) {
-      const tx = pending.get(txHash);
-      if (!tx) return; // not ours, or already confirmed
+      const entry = pending.get(txHash);
+      if (!entry) return; // not ours, or already confirmed
       try {
-        await tx.awaitInclusion({ timeoutMs: CONFIRM_TIMEOUT_MS });
+        await entry.tx.awaitInclusion({ timeoutMs: CONFIRM_TIMEOUT_MS });
         pending.delete(txHash);
       } catch (e) {
         const code = (e as { code?: unknown })?.code;
         if (code === "CONFIRM_TIMEOUT") throw new TxNotConfirmedError(txHash);
         if (code === "SCRIPT_FAILED") {
+          if (entry.input) submittedInputs.delete(entry.input);
           pending.delete(txHash);
           throw new Error("The transaction landed but a script failed; the collateral was taken. Nothing else changed.");
         }
@@ -193,19 +196,25 @@ export function createLiveApiFromClient(client: ClientLike): OchreApi {
     async claim(wallet, grant) {
       const api = cip30(wallet);
       let raw = seen.get(grant.receiptUnit);
-      if (!raw || raw.utxo.input.txHash !== grant.utxo.txHash) raw = await client.findGrant(grant.receiptUnit);
+      if (!raw || raw.utxo.input.txHash !== grant.utxo.txHash || raw.utxo.input.outputIndex !== grant.utxo.outputIndex) {
+        raw = await client.findGrant(grant.receiptUnit);
+      }
       if (!raw) throw new Error("This grant is no longer on chain (fully claimed or recovered).");
       if (raw.datum.beneficiary.kind !== "key" || !wallet.keyHashes.includes(raw.datum.beneficiary.hash)) {
         throw new Error("Only the beneficiary can claim this grant");
       }
+      const input = `${raw.utxo.input.txHash}#${raw.utxo.input.outputIndex}`;
+      if (submittedInputs.has(input)) throw new Error("A claim for this output was already submitted. Refresh grants before trying again.");
+      submittedInputs.add(input);
       try {
         const tx = await client.claim(api, raw);
         await tx.sign();
         await tx.submit();
-        pending.set(tx.txHash, tx);
+        pending.set(tx.txHash, { tx, input });
         seen.delete(grant.receiptUnit); // the UTxO moved; re-list to see the continuation
         return { txHash: tx.txHash };
       } catch (e) {
+        submittedInputs.delete(input);
         throw walletError(e);
       }
     },
