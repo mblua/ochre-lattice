@@ -40,6 +40,8 @@ In a multi-address wallet, grants are found for every address the wallet reports
 
 ## Hosted build (public site)
 
+The public build targets [salaria.fi](https://salaria.fi/) on Cardano **preprod**. Before launch, verify that Koios accepts browser requests from `https://salaria.fi`. The local Vite proxy is unavailable on the static site.
+
 Every `VITE_*` value ends up in the bundle, so a site other people load must not contain any provider key. Build it with:
 
 ```bash
