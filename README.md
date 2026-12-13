@@ -116,9 +116,12 @@ CARDANO_INIT_REQUIRE_DEVNET=1 just test  # Require the full devnet run
 just test-integration                    # Run the devnet suite on its own
 ```
 
-Install [Yaci DevKit](devnet/README.md) for the end-to-end tests. Without
-it, a normal test run can skip devnet. The strict command fails if the
-devnet cannot run. To work on one component, use `just -f <dir>/Justfile --list`
+Install [Yaci DevKit](devnet/README.md) for the end-to-end tests. If you
+use a Node version manager, run the tests with the Node version that has
+`yaci-devkit` installed. A normal test run can skip devnet when the CLI is
+missing. The strict command fails if the devnet cannot run.
+
+To work on one component, use `just -f <dir>/Justfile --list`
 with `on-chain`, `off-chain`, `frontend` or `devnet`.
 
 ### Grant batches
