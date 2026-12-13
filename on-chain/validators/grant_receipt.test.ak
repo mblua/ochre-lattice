@@ -17,9 +17,11 @@ use cardano/transaction.{
 use contracts_library/settings/types as settings_types
 use contracts_library/vesting/types as vesting_types
 use grant_receipt
+use linear_vesting
 use ochre/grant.{bps_denominator, receipt_name}
 use ochre/types.{BurnReceipts,
   FeeConfig, FeeSettings, MintReceipts} as ochre_types
+use settings_typed
 
 // ----------------------------------------------------------------- fixtures
 
@@ -52,7 +54,7 @@ const flat = 5_000_000
 
 const bps = 20
 
-/// Validity range of every fixture tx: [lb, ub].
+/// Default validity range of the creation fixtures: [lb, ub].
 const lb = 1_000_000
 
 const ub = 2_000_000
@@ -746,7 +748,19 @@ test ok_bundle_max_length() {
 
 // ------------------------------------------------------------- schedule
 
+// Ledger validity intervals include the first slot and exclude the last bound.
+fn window(lower: Int, upper: Int) -> interval.Interval {
+  interval.Interval {
+    lower_bound: interval.after(lower).lower_bound,
+    upper_bound: interval.entirely_before(upper).upper_bound,
+  }
+}
+
 fn with_times(s: Int, e: Int, r: Int) -> Bool {
+  create_in(s, e, r, interval.between(lb, ub))
+}
+
+fn create_in(s: Int, e: Int, r: Int, range: interval.Interval) -> Bool {
   let name = receipt_name(seed(), 0)
   let d = vesting_types.VestingDatum {
     ..datum_for(bundle(one(), name)),
@@ -754,12 +768,11 @@ fn with_times(s: Int, e: Int, r: Int) -> Bool {
     end_time: e,
     recovery_time: r,
   }
-  run(
-    tx_with(
-      [grant_output(d, value_for(one(), name)), fee_output(fee_for([one()]))],
-      mint_n(1),
-    ),
+  let tx = tx_with(
+    [grant_output(d, value_for(one(), name)), fee_output(fee_for([one()]))],
+    mint_n(1),
   )
+  run(Transaction { ..tx, validity_range: range })
 }
 
 test ok_recovery_exactly_at_gap() {
@@ -777,6 +790,49 @@ test recovery_gap_counts_from_tx_upper_bound() fail {
 
 test ok_recovery_from_tx_upper_bound() {
   with_times(100, 200, ub + gap)
+}
+
+test creation_after_end_based_gap() {
+  with_times(start, end, end + gap + 1)
+}
+
+test creation_before_upper_based_gap() fail {
+  with_times(100, 200, ub + gap - 1)
+}
+
+test creation_after_upper_based_gap() {
+  with_times(100, 200, ub + gap + 1)
+}
+
+test creation_upper_touches_end_both_endpoint_types() {
+  and {
+    create_in(start, end, end + gap, interval.before(end)),
+    create_in(start, end, end + gap, interval.entirely_before(end)),
+  }
+}
+
+test creation_exclusive_upper_still_uses_end_if_later() fail {
+  create_in(start, end, end + gap - 1, interval.entirely_before(ub))
+}
+
+test creation_crossing_end_requires_gap_from_upper() fail {
+  create_in(start, end, end + gap, window(end - 1, end + 1))
+}
+
+test creation_crossing_end_with_full_gap() {
+  create_in(start, end, end + gap + 1, window(end - 1, end + 1))
+}
+
+test creation_crossing_latest_allowed_upper() fail {
+  create_in(100, 200, ub + gap, window(ub - 1, ub + 1))
+}
+
+test creation_exclusive_upper_at_cutoff() {
+  create_in(100, 200, ub + gap, interval.entirely_before(ub))
+}
+
+test creation_exclusive_upper_one_late_still_rejected() fail {
+  create_in(100, 200, ub + gap, interval.entirely_before(ub + 1))
 }
 
 test times_in_seconds() fail {
@@ -833,4 +889,214 @@ test receipt_name_vectors() {
     receipt_name(seed(), 0) == #"dbd5df42b3d4120a9e8f6d3b2eedcdc21ad27cf76e95978564f66f44e0240184",
     receipt_name(seed(), 1) == #"4a6e3512acbb38a3d6bcf53d5452e11f6b34c30d0405139e3328fd7a63e2d612",
   }
+}
+
+// ------------------------------------------------------------- vesting deadlines
+
+// The same receipt-backed input for Claim and Cancel. A partial claim leaves
+// the receipt with the original datum. A terminal spend has no continuation.
+fn spend_grant(
+  action: vesting_types.VestingRedeemer,
+  range: interval.Interval,
+  locked: Int,
+) -> Bool {
+  let spec = Spec { ada: 1_000_000_000, tok: 0 }
+  let name = receipt_name(seed(), 0)
+  let datum = datum_for(bundle(spec, name))
+  let input = Input { output_reference: seed(), output: grant(spec, 0) }
+  let signer = when action is {
+    vesting_types.Claim -> beneficiary
+    vesting_types.Cancel -> employer
+  }
+  let outputs = if locked == 0 {
+    [
+      Output {
+        ..input.output,
+        address: from_verification_key(signer),
+        datum: transaction.NoDatum,
+      },
+    ]
+  } else {
+    let value = assets.from_lovelace(locked) |> assets.add(own_policy, name, 1)
+    [grant_output(datum, value)]
+  }
+  let tx = Transaction {
+    ..placeholder,
+    inputs: [input],
+    outputs,
+    extra_signatories: [signer],
+    validity_range: range,
+  }
+  linear_vesting.linear_vesting.spend(
+    Some(datum),
+    action,
+    input.output_reference,
+    tx,
+  )
+}
+
+fn claim(range: interval.Interval, locked: Int) -> Bool {
+  spend_grant(vesting_types.Claim, range, locked)
+}
+
+// 1,000 lovelace vest per millisecond. The validator uses the numeric lower
+// bound even if exclusive, regardless of how late the transaction may land.
+test claim_first_millisecond() {
+  let rest = 999_999_000
+  and {
+    !claim(window(start - 1, start + 2), rest),
+    !claim(interval.after(start), rest),
+    !claim(interval.entirely_after(start), rest),
+    claim(interval.after(start + 1), rest),
+    !claim(interval.after(start + 1), rest - 1),
+  }
+}
+
+test claim_before_or_at_start_must_preserve_everything() {
+  and {
+    claim(interval.after(start - 1), 1_000_000_000),
+    claim(interval.after(start), 1_000_000_000),
+    !claim(interval.after(start - 1), 999_999_999),
+    !claim(interval.after(start), 999_999_999),
+  }
+}
+
+test claim_crossing_end_still_owes_remainder() {
+  let range = window(end - 1_000, end + 1)
+  and {
+    claim(range, 1_000_000),
+    !claim(range, 999_999),
+    !claim(range, 0),
+  }
+}
+
+test full_claim_requires_lower_at_least_end() {
+  and {
+    !claim(interval.between(end - 2, end - 1), 0),
+    !claim(interval.entirely_after(end - 1), 0),
+    claim(interval.after(end), 0),
+    claim(interval.entirely_after(end), 0),
+    claim(interval.after(end + 1), 0),
+  }
+}
+
+test claim_missing_lower_bound() fail {
+  claim(interval.before(end + 1), 0)
+}
+
+fn recover(range: interval.Interval) -> Bool {
+  spend_grant(vesting_types.Cancel, range, 0)
+}
+
+test recovery_range_must_be_entirely_after_deadline() {
+  let deadline = end + gap
+  and {
+    !recover(interval.between(deadline - 2, deadline - 1)),
+    !recover(window(deadline - 1, deadline + 2)),
+    !recover(window(deadline, deadline + 2)),
+    recover(interval.entirely_between(deadline, deadline + 2)),
+    recover(interval.after(deadline + 1)),
+    !recover(interval.before(deadline + 1)),
+  }
+}
+
+// ------------------------------------------------------------- fee deadlines
+
+const apply_delay = 20_000
+
+// Reuse the authenticated Settings output and change only the inline datum.
+// The proposal's successor is exactly the input used for Apply.
+fn change_fee(
+  action: settings_types.SpendRedeemer,
+  range: interval.Interval,
+) -> Bool {
+  let settings = settings_input()
+  let current: Data = FeeSettings { config: fee_config() }
+  let next: Data = FeeSettings {
+    config: FeeConfig { ..fee_config(), fee_bps: bps + 1 },
+  }
+  let pending = settings_types.SettingsDatum {
+    current,
+    next: Some(next),
+    next_apply: Some(ub + apply_delay),
+  }
+  let (before, after) = when action is {
+    settings_types.Propose { .. } ->
+      (
+        settings_types.SettingsDatum { current, next: None, next_apply: None },
+        pending,
+      )
+    settings_types.Apply { .. } ->
+      (
+        pending,
+        settings_types.SettingsDatum {
+          current: next,
+          next: None,
+          next_apply: None,
+        },
+      )
+    settings_types.Close -> fail
+  }
+  let input = Input {
+    ..settings,
+    output: Output { ..settings.output, datum: InlineDatum(before) },
+  }
+  let tx = Transaction {
+    ..placeholder,
+    inputs: [input],
+    outputs: [Output { ..settings.output, datum: InlineDatum(after) }],
+    extra_signatories: [employer],
+    validity_range: range,
+  }
+  let admin = VerificationKey(employer)
+  settings_typed.settings_typed.spend(
+    seed(),
+    admin,
+    admin,
+    apply_delay,
+    settings_token,
+    Some(before),
+    action,
+    input.output_reference,
+    tx,
+  )
+}
+
+fn propose(range: interval.Interval) -> Bool {
+  change_fee(settings_types.Propose { out_ix: 0 }, range)
+}
+
+test proposal_upper_must_leave_full_delay() {
+  and {
+    propose(interval.before(ub - 1)),
+    propose(interval.before(ub)),
+    propose(interval.entirely_before(ub)),
+    !propose(interval.entirely_before(ub + 1)),
+    !propose(window(ub - 1, ub + 1)),
+    !propose(interval.between(ub + 1, ub + 2)),
+  }
+}
+
+test proposal_missing_upper_bound() fail {
+  propose(interval.after(lb))
+}
+
+fn apply_fee(range: interval.Interval) -> Bool {
+  change_fee(settings_types.Apply { out_ix: 0 }, range)
+}
+
+test apply_lower_must_reach_next_apply() {
+  let deadline = ub + apply_delay
+  and {
+    !apply_fee(interval.between(deadline - 2, deadline - 1)),
+    !apply_fee(window(deadline - 1, deadline + 2)),
+    !apply_fee(interval.entirely_after(deadline - 1)),
+    apply_fee(interval.after(deadline)),
+    apply_fee(interval.entirely_after(deadline)),
+    apply_fee(interval.after(deadline + 1)),
+  }
+}
+
+test apply_missing_lower_bound() fail {
+  apply_fee(interval.before(ub + apply_delay + 1))
 }
