@@ -35,7 +35,7 @@ v0.2.0 (preview, **not audited**):
   `blake2b_256(seed.tx_id ++ u16be(seed.output_index) ++ u16be(i))`.
   Listed in the bundle with total 1, so it vests as 0 until `end_time` and
   every claim must keep it in the continuation. The receipt unit is the
-  grant's stable id. After `end_time` the beneficiary takes it.
+  grant's stable id. A full claim at or after `end_time` releases it.
 - **Settings NFT**: identifies the Settings UTxO (library).
 
 ## Fee config (Settings `current`)
@@ -89,16 +89,14 @@ negative.
 |---|---|---|---|---|
 | Launch (admin) | admin seed | – | Settings UTxO (NFT + fee config) | Settings NFT |
 | Create grants (employer) | employer seed + funds | Settings UTxO | n grants, fee to treasury (datum = seed), change | n receipts |
-| Claim (beneficiary) | grant | – | continuation (same datum, rest + receipt), payout | – |
+| Claim (beneficiary) | grant | – | payout, plus continuation (same datum, rest + receipt) if partial | – |
 | Propose fee (admin) | Settings UTxO | – | Settings UTxO with `next`, `next_apply` | – |
-| Apply fee (admin, after `next_apply`) | Settings UTxO | – | Settings UTxO with `current = next` | – |
+| Apply fee (admin, at or after `next_apply`) | Settings UTxO | – | Settings UTxO with `current = next` | – |
 | Recover (locker, strictly after `recovery_time`) | live grant | – | client returns all remaining assets to the locker | – |
 | Close Settings (admin) | Settings UTxO | – | change to admin, no successor | burn 1 Settings NFT |
 
-Claim and recover are the library's `Claim` / `Cancel`; our policy does not
-run there. For a key locker, `Cancel` requires the locker's signature and a
-finite lower validity bound strictly greater than `recovery_time`. The client
-starts at the first slot after that instant. The validator lets the locker
+Claim and recover use the library's `Claim` and `Cancel` without running the
+receipt policy. A key locker must sign `Cancel`. The validator lets the locker
 choose the destination. The client pays the full current UTxO (including
 the receipt, any extra lovelace and native tokens) to the locker’s change
 address in a separate output. The wallet funds the network fee.
@@ -108,6 +106,58 @@ and `Burn` destroys its unique NFT. The original launch seed is spent, so
 the NFT cannot be reissued. New receipt mints lose their required reference
 input. Existing grants still support both `Claim` and `Cancel` independently
 of Settings.
+
+### Deadlines and transaction validity (CARDANO-06)
+
+Validators read the transaction's validity interval, never the wallet clock
+or the time a block arrives. Cardano transactions use **[L, U)**, including
+the start of the first valid slot L and excluding the start of the first
+invalid slot U. The scripts see **POSIX milliseconds** since the Unix epoch.
+Durations are in milliseconds too. Each row requires the named bound to be
+finite. The other bound cannot substitute for it.
+
+| Action | Required bound (POSIX ms) | Rule and equality |
+|---|---|---|
+| Create grants | Upper U | `start_time < end_time < recovery_time` and `recovery_time >= max(end_time, U) + min_recovery_gap`. The exact minimum is valid. |
+| Claim | Lower L | Nothing scheduled vests through `start_time`. For `start_time < L < end_time`, each asset vests linearly, rounded down. A full claim is allowed when `L >= end_time`. |
+| Recover | Lower L | The entire interval must be strictly after `recovery_time`. For an inclusive start, `L > recovery_time`. |
+| Propose fee | Upper U | `next_apply >= U + apply_delay`. Equality is valid. The current fee stays in force. |
+| Apply fee | Lower L | `L >= next_apply` for the pending proposal. The fee changes only when the admin's Apply transaction succeeds. |
+
+Creation and proposal use the numeric U even when it is excluded. Claim and
+Apply likewise use the numeric L even for an open start. Recovery checks
+inclusivity explicitly. In a script test, `(recovery_time, U)` passes while
+`[recovery_time, U)` fails. An interval that starts too early and crosses a
+deadline still starts too early. Recovery opens a second way to spend the
+grant. The beneficiary can still claim until the locker spends it.
+
+#### How the client chooses slots
+
+`OchreClient` uses the network's slot clock. Mesh rounds requested starts up
+and ends down to slot boundaries. The client chooses these times before signing.
+
+- **Create.** The requested end is now plus the transaction lifetime (default
+  10 minutes). The client uses this unrounded end for the minimum recovery
+  time and adds 1 second if the employer omits `recoveryTime`. The preprod
+  gap is 30 days (2,592,000,000 ms).
+- **Claim.** To allow for a lagging node, the client subtracts 60 seconds
+  from now and rounds **down** to a slot start before computing the payout.
+  The wallet's estimate can therefore exceed what this transaction releases.
+- **Recover.** The client waits for the first slot starting strictly after
+  `recovery_time`, even when the deadline itself is a slot start.
+- **Propose.** The requested window runs from 60 seconds before now to
+  60 seconds after now. The client sets `next_apply` to the **unrounded**
+  end plus the delay (24 hours, or 86,400,000 ms, on preprod). Rounding U
+  down can only increase the margin.
+- **Apply.** The client rounds the later of `next_apply` and now minus
+  60 seconds **up** to a slot start. The chain must reach that slot.
+
+**Example for a beneficiary.** Your grant ends at 12:00:00.500 UTC on a
+network with one-second slots starting on whole seconds. At 12:01:00.500
+the claim starts at 12:00:00.000, still half a second short. A partial
+claim leaves the receipt and the required balance locked. For a full claim,
+build a new transaction at 12:01:01.000 or later. Waiting to sign the
+earlier transaction does not move its start.
 
 ### Creating a batch in the client
 
@@ -163,5 +213,5 @@ the coverage of CARDANO-07 and CARDANO-08.
 - A receipt re-locked with its original datum after `end_time` shows the
   finished grant again; its funds are claimable at once by the beneficiary.
 - A script beneficiary needs a registered stake credential to claim.
-- Fee changes need an admin `Apply` transaction after `apply_delay`.
+- Fee changes need an admin `Apply` transaction at or after `next_apply`.
 - contracts-library v0.2.0 is a preview and is not audited.

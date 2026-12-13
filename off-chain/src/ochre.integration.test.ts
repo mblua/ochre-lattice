@@ -224,7 +224,10 @@ async function setup(funding = "5000") {
     const { provider, network, admin, employer, beneficiary, treasury, fee0, launched, client } = await setup();
 
     // ---- a batch of two grants in one tx
-    const now = Date.now();
+    const slotStart = (ms: number, round: "up" | "down") =>
+      client.builder.timeAt(client.builder.slotAt(ms, round));
+    // Use times between slots so rounding in the wrong direction cannot go unnoticed.
+    const now = slotStart(Date.now(), "down") + 1;
     const grants = [
       {
         beneficiary: beneficiary.address,
@@ -239,7 +242,8 @@ async function setup(funding = "5000") {
         endTime: now + 3_600_000,
       },
     ];
-    const created = await client.createGrants(employer.wallet, grants);
+    const created = await client.createGrants(employer.wallet, grants, { nowMs: now });
+    expect(created.tx.validity?.until).toBe(slotStart(now + TTL, "down"));
     expect(created.fee).toBe(computeFee(fee0, [100n * ADA, 1n * ADA]));
     expect(created.fee).toBe(10n * ADA + 202_000n);
     await send(created.tx);
@@ -267,7 +271,10 @@ async function setup(funding = "5000") {
     // ---- partial claim by the beneficiary; the receipt stays in the grant
     await wait(15_000);
     const before = (await client.findGrant(created.receiptUnits[0]))!;
-    const claim = await client.claim(beneficiary.wallet, before);
+    expect(before.datum.recoveryTime).toBe(grants[0].endTime + GAP + 1_000);
+    const claimNow = slotStart(Date.now(), "down") + 1;
+    const claim = await client.claim(beneficiary.wallet, before, { nowMs: claimNow });
+    expect(claim.validity?.from).toBe(slotStart(claimNow - 60_000, "down"));
     await send(claim);
     await confirmed(provider, claim.txHash);
     const after = await poll(
@@ -281,14 +288,22 @@ async function setup(funding = "5000") {
 
     // ---- fee change: propose (pending), wait apply_delay, apply
     const fee1: FeeConfig = { ...fee0, feeBps: 30, flatFeeLovelace: 4n * ADA };
-    const propose = await client.proposeFee(admin.wallet, fee1);
+    const proposalNow = slotStart(Date.now(), "down") + 1;
+    const propose = await client.proposeFee(admin.wallet, fee1, { nowMs: proposalNow });
+    expect(propose.validity?.from).toBe(slotStart(proposalNow - 60_000, "up"));
+    expect(propose.validity?.until).toBe(slotStart(proposalNow + 60_000, "down"));
     await send(propose);
     await confirmed(provider, propose.txHash);
     const pending = await poll(() => client.readFeeSettings(), (s) => s.next !== null);
     expect(pending.current).toEqual(fee0);
     expect(pending.next).toEqual(fee1);
+    const delay = launched.deployment.settings.applyDelayMs;
+    expect(pending.nextApplyMs).toBe(proposalNow + 60_000 + delay);
+    expect(pending.nextApplyMs!).toBeGreaterThanOrEqual(propose.validity!.until! + delay);
     await wait(Math.max(0, pending.nextApplyMs! - Date.now()) + 5_000);
-    const apply = await client.applyFee(admin.wallet);
+    const applyNow = Date.now();
+    const apply = await client.applyFee(admin.wallet, { nowMs: applyNow });
+    expect(apply.validity?.from).toBe(slotStart(Math.max(pending.nextApplyMs!, applyNow - 60_000), "up"));
     await send(apply);
     await confirmed(provider, apply.txHash);
     const applied = await poll(() => client.readFeeSettings(), (s) => s.next === null);
@@ -396,7 +411,7 @@ async function setup(funding = "5000") {
         endTime: now,
       },
     ];
-    const created = await client.createGrants(employer.wallet, grants);
+    const created = await client.createGrants(employer.wallet, grants, { nowMs: now });
     await confirmed(provider, await send(created.tx));
     const [recoverUnit, claimUnit] = created.receiptUnits;
     const original = (await client.findGrant(recoverUnit))!;
@@ -424,6 +439,7 @@ async function setup(funding = "5000") {
         { payer: signer.wallet },
       );
     const deadline = remaining.datum.recoveryTime;
+    expect(deadline).toBe(now + TTL + launched.deployment.receipt.minRecoveryGapMs + 1_000);
     await expect(cancel(employer, deadline - 5_000)).rejects.toMatchObject(scriptFailure("SPEND"));
 
     await expect(client.closeSettings(admin.wallet, client.receipt.policyId)).rejects.toThrow(/exact Settings policy ID/i);
@@ -449,6 +465,7 @@ async function setup(funding = "5000") {
     await poll(() => provider.fetchLatestBlock(), (tip) => tip.time * 1000 > deadline + 2_000 && Date.now() > deadline + 2_000);
     await expect(client.recover(beneficiary.wallet, recoverUnit)).rejects.toThrow(/designated locker/i);
     const recovery = await client.recover(employer.wallet, recoverUnit);
+    expect(recovery.tx.validity?.invalidBefore).toBe(client.builder.slotAt(deadline, "down") + 1);
     expect(recovery.tx.validity!.from!).toBeGreaterThan(deadline);
     await expect(cancel(beneficiary, recovery.tx.validity!.from!)).rejects.toMatchObject(scriptFailure("SPEND"));
     expect(recovery.destination).toBe(employer.address);
