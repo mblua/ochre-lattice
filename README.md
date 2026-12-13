@@ -48,6 +48,20 @@ just build-off-chain
 just test-off-chain
 ```
 
+### Grant batches
+
+Use **Create grants** in the app to [preview and sign batches](frontend/README.md).
+The client groups up to three grants per transaction and checks the
+[transaction budget](spec/grant-budget.md) before signing. Review the
+recipients, locked ADA, protocol fee and network fee for each transaction.
+After an interruption, reconnect the same wallet in the same browser and
+check any pending transaction before continuing. Clearing site data or
+switching browsers loses this local progress.
+
+For the TypeScript client, use `OchreClient.planGrants` for a preview and
+`createGrants` for one transaction. Refresh the plan after each confirmation
+and keep confirmed rows out of the next call. See the [batch rules](spec/grants.md#creating-a-batch-in-the-client).
+
 ## Devnet: Yaci DevKit
 
 The `devnet/` directory runs a local throwaway chain via Yaci DevKit. `just test-integration` spins it up, runs an integration smoke test, and tears it down; `just -f devnet/Justfile dev` starts a persistent devnet that off-chain components connect to automatically (via `.env`).
