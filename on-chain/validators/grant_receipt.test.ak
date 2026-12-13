@@ -5,6 +5,7 @@
 //// (`ok_*` tests check the fixtures themselves are valid).
 
 use aiken/collection/list
+use aiken/fuzz
 use aiken/interval
 use cardano/address.{
   Address, Inline, Script, VerificationKey, from_script, from_verification_key,
@@ -231,13 +232,16 @@ fn tx_with(outputs: List<Output>, mint: Assets) -> Transaction {
   }
 }
 
-/// The honest transaction for `specs`: grants, exact fee, exact mint.
-fn honest(specs: List<Spec>) -> Transaction {
+fn paying(specs: List<Spec>, lovelace: Int) -> Transaction {
   let grants = list.indexed_map(specs, fn(i, s) { grant(s, i) })
   tx_with(
-    list.concat(grants, [fee_output(fee_for(specs))]),
+    list.concat(grants, [fee_output(lovelace)]),
     mint_n(list.length(specs)),
   )
+}
+
+fn honest(specs: List<Spec>) -> Transaction {
+  paying(specs, fee_for(specs))
 }
 
 fn run(tx: Transaction) -> Bool {
@@ -326,6 +330,104 @@ test ok_burn() {
       mint: assets.from_asset(own_policy, receipt_name(seed(), 0), -1),
     },
   )
+}
+
+// ------------------------------------------------------------- batch fees
+
+type FeeBatch {
+  specs: List<Spec>,
+  rate: Int,
+  base: Int,
+}
+
+fn fee_batch() -> Fuzzer<FeeBatch> {
+  let ada = fuzz.int_between(2_000_000, 500_000_000)
+  let tok = fuzz.int_between(1, 1_000_000)
+  let spec = fuzz.either3(
+    fuzz.map(ada, fn(a) { Spec { ada: a, tok: 0 } }),
+    fuzz.map(tok, fn(t) { Spec { ada: 0, tok: t } }),
+    fuzz.map2(ada, tok, fn(a, t) { Spec { ada: a, tok: t } }),
+  )
+  // Keep the payment positive even for token-only batches at zero bps.
+  let specs, rate, base <- fuzz.map3(
+    fuzz.list_between(spec, 2, 6),
+    fuzz.either3(
+      fuzz.constant(0),
+      fuzz.constant(10_000),
+      fuzz.int_between(1, 9_999),
+    ),
+    fuzz.int_between(2_000_000, 10_000_000),
+  )
+  FeeBatch { specs, rate, base }
+}
+
+// Independent oracle: charge each grant separately, carrying fractions of a
+// lovelace into the next grant. Discard only the final remainder.
+fn batch_fee(batch: FeeBatch) -> Int {
+  let (due, _) = list.foldl(
+    batch.specs,
+    (0, 0),
+    fn(spec, acc) {
+      let (whole, carry) = acc
+      let units = spec.ada * batch.rate + carry
+      (whole + batch.base + units / 10_000, units % 10_000)
+    },
+  )
+  due
+}
+
+fn batch_payment(batch: FeeBatch, amount: Int) -> Bool {
+  let current: Data = FeeSettings {
+    config: FeeConfig {
+      fee_bps: batch.rate,
+      flat_fee_lovelace: batch.base,
+      treasury: treasury(),
+    },
+  }
+  run(
+    Transaction {
+      ..paying(batch.specs, amount),
+      reference_inputs: [settings_input_with(settings_policy, current)],
+    },
+  )
+}
+
+// The policy aborts on underpayment. Replay the same generator and seed in
+// both properties so that only the tagged treasury amount changes.
+test batch_fee_exact(batch via fee_batch()) {
+  batch_payment(batch, batch_fee(batch))
+}
+
+test batch_fee_one_lovelace_short(batch via fee_batch()) fail {
+  batch_payment(batch, batch_fee(batch) - 1)
+}
+
+// At 20 bps each grant contributes 4,000.5 lovelace plus the flat fee.
+fn two_half_lovelaces(payment: Int) -> Bool {
+  let spec = Spec { ada: 2_000_250, tok: 0 }
+  run(paying([spec, spec], payment))
+}
+
+test batch_fee_rounds_once() {
+  two_half_lovelaces(10_008_001)
+}
+
+test batch_fee_rounded_per_grant() fail {
+  two_half_lovelaces(10_008_000)
+}
+
+// Each 2,500 ADA grant owes 5 ADA flat plus 5 ADA at 20 bps.
+fn two_ten_ada_fees(payment: Int) -> Bool {
+  let spec = Spec { ada: 2_500_000_000, tok: 0 }
+  run(paying([spec, spec], payment))
+}
+
+test batch_fee_twenty_ada_covers_both() {
+  two_ten_ada_fees(20_000_000)
+}
+
+test batch_fee_ten_ada_cannot_cover_both() fail {
+  two_ten_ada_fees(10_000_000)
 }
 
 // ------------------------------------------------------------- fee (rejected)
