@@ -1,9 +1,4 @@
-/**
- * The contract between the UI and the chain. `mock.ts` implements it with
- * in-browser demo data; `live.ts` will wrap the browser-safe off-chain API
- * from the on-chain team (createGrants, claim, readFeeSettings, computeFee,
- * listGrantsByReceipt) once it lands.
- */
+/** Shared contract for the live and demo adapters. */
 import type { FeeSettings } from "../lib/fee";
 import type { GrantAsset } from "../lib/vesting";
 import type { ConnectedWallet } from "../wallet/cip30";
@@ -46,11 +41,32 @@ export interface Grant {
   recoveryMs: number;
 }
 
-export interface CreateGrantsResult {
+export interface BatchCost {
+  lockedLovelace: bigint;
+  feeLovelace: bigint;
+  networkFee: bigint;
+}
+
+export interface GrantBatch extends BatchCost {
+  count: number;
+  settingsRef: string;
+}
+
+export interface CreateGrantsResult extends BatchCost {
   txHash: string;
   receiptUnits: string[];
-  /** Protocol fee paid to the treasury, in lovelace. */
-  feeLovelace: bigint;
+  recovery?: {
+    seed: { txHash: string; outputIndex: number };
+    address: string;
+    invalidHereafter: number;
+  };
+}
+
+export interface BatchApproval {
+  preview: GrantBatch;
+  confirmedReceipts: string[];
+  /** A failed checkpoint must stop submission, even after the wallet signs. */
+  beforeSubmit: (result: CreateGrantsResult) => void;
 }
 
 export interface OchreApi {
@@ -58,8 +74,11 @@ export interface OchreApi {
   readFeeSettings(): Promise<FeeSettings>;
   /** Earliest recovery time the chain accepts for a grant ending at `endMs`, created now. */
   minRecoveryTime(endMs: number, nowMs: number): number;
+  readonly maxGrantsPerTx: number;
+  planGrants(wallet: ConnectedWallet, grants: GrantInput[]): Promise<GrantBatch[]>;
+  grantStatus(result: CreateGrantsResult): Promise<"pending" | "confirmed" | "failed">;
   /** One tx: a vesting output per grant + protocol fee + one receipt NFT per grant. */
-  createGrants(wallet: ConnectedWallet, grants: GrantInput[]): Promise<CreateGrantsResult>;
+  createGrants(wallet: ConnectedWallet, grants: GrantInput[], approval: BatchApproval): Promise<CreateGrantsResult>;
   // Security rule: list ONLY receipt-backed grants (matching an Ochre
   // grant_receipt), never every UTxO at the shared vesting address.
   /** Receipt-backed grants whose datum locker is the wallet's key (employer view). */
@@ -75,8 +94,6 @@ export interface OchreApi {
   awaitConfirmation(txHash: string): Promise<void>;
 }
 
-export const MAX_GRANTS_PER_TX = 3;
-
 /** How long the UI waits for a block before telling the user to refresh later. */
 export const CONFIRM_TIMEOUT_MS = 180_000;
 
@@ -84,5 +101,12 @@ export class TxNotConfirmedError extends Error {
   constructor(readonly txHash: string) {
     super("Not in a block yet after 3 minutes. It may still land: refresh in a little while.");
     this.name = "TxNotConfirmedError";
+  }
+}
+
+export class TxScriptFailedError extends Error {
+  constructor() {
+    super("The transaction landed but a script failed. The collateral was taken. Nothing else changed.");
+    this.name = "TxScriptFailedError";
   }
 }

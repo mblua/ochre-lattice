@@ -120,3 +120,8 @@ input[type="checkbox"] { width: 20px; height: 20px; }
 .badge-recoverable { background: var(--err-soft); color: var(--err); }
 
 .app-footer { margin-top: 48px; border-top: 1px solid var(--line); padding-top: 16px; }
+
+.grant-review { overflow-wrap: anywhere; }
+.grant-review summary { cursor: pointer; font-weight: 600; }
+.recipients { padding-left: 1.5rem; }
+.recipients li { margin-bottom: 0.75rem; }

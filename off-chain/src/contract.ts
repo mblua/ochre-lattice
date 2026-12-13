@@ -11,6 +11,7 @@ import {
   deserializeAddress,
   type IFetcher,
   type ISubmitter,
+  minCoin,
   mint,
   type NetworkInput,
   output,
@@ -45,6 +46,8 @@ import {
   vestingScriptAddress,
 } from "@contracts-library/meshjs";
 
+import { checkGrantBudget, exceedsBudget, MAX_GRANTS_PER_TX } from "./budget.js";
+export { MAX_GRANTS_PER_TX, GRANT_BUDGET_PERCENT } from "./budget.js";
 import { bundledBlueprint } from "./blueprint.generated.js";
 import {
   computeFee,
@@ -144,6 +147,17 @@ export type GrantInput = {
   endTime: number;
   /** POSIX ms. Default: the earliest the policy accepts (see `minRecoveryTime`). */
   recoveryTime?: number;
+};
+
+export type GrantBatch = {
+  tx: BuiltTx;
+  receiptUnits: string[];
+  seed: OutRef;
+  /** Protocol fee in lovelace, rounded once for this transaction. */
+  fee: bigint;
+  networkFee: bigint;
+  /** Actual lovelace in the grant outputs, including any extra minimum ADA. */
+  lockedLovelace: bigint;
 };
 
 /** A receipt-backed grant found on-chain. */
@@ -265,6 +279,23 @@ function blockfrostMintTxOf(provider: OchreProvider): (unit: string) => Promise<
   };
 }
 
+// Mesh 2.0.1 providers can throw either a structured error or a JSON response string.
+function missingTransaction(error: unknown): boolean {
+  try {
+    const response = typeof error === "string" ? JSON.parse(error) : error;
+    return response?.status === 404 || response?.kind === "notFound";
+  } catch {
+    return false;
+  }
+}
+
+function singleGrantError(index: number, error: unknown): Error {
+  return new Error(
+    `Grant ${index + 1} cannot fit in one transaction. Reduce the token bundle or consolidate wallet inputs. ` +
+    (error instanceof Error ? error.message : String(error)), { cause: error },
+  );
+}
+
 export class OchreClient {
   readonly provider: OchreProvider;
   readonly deployment: OchreDeployment;
@@ -330,39 +361,112 @@ export class OchreClient {
 
   // ------------------------------------------------------------ grants
 
+  /** Reconcile a saved, possibly submitted batch. Absence alone never authorizes a retry. */
+  async grantStatus(
+    txHash: string, receiptUnits: string[],
+    recovery?: { seed: OutRef; address: string; invalidHereafter: number },
+  ): Promise<"confirmed" | "failed" | "pending"> {
+    if (!receiptUnits.length || new Set(receiptUnits).size !== receiptUnits.length) return "pending";
+    let info;
+    try {
+      info = await this.provider.fetchTxInfo(txHash);
+    } catch (error) {
+      if (!missingTransaction(error)) throw error;
+      if (!recovery || !this.provider.fetchLatestBlock) return "pending";
+      const { seed, address, invalidHereafter } = recovery;
+      if (!Number.isSafeInteger(invalidHereafter) || invalidHereafter <= 0 ||
+          !receiptUnits.every((unit, i) => unit === this.receipt.policyId + receiptName(seed, i))) return "pending";
+      // Crash before submit or dropped transaction. Require an indexed tip beyond
+      // expiry (plus two minutes on preprod) AND the very same unspent seed.
+      const tip = await this.provider.fetchLatestBlock();
+      if (!(Number(tip.slot) >= invalidHereafter + 120)) return "pending";
+      const utxos = await this.provider.fetchAddressUTxOs(address);
+      return utxos.some(({ input }) => input.txHash === seed.txHash && input.outputIndex === seed.outputIndex)
+        ? "failed" : "pending";
+    }
+    if (info.hash !== txHash || (!info.block && !(Number(info.blockHeight) > 0))) return "pending";
+    if (info.validContract === false) return "failed";
+    if (info.validContract === true) return "confirmed";
+    // Yaci omits validity. Require the complete set of grant outputs there.
+    if (this.deployment.network !== "devnet") return "pending";
+    const outputs = await this.provider.fetchUTxOs(txHash);
+    const minted = outputs.filter(u => u.input.txHash === txHash && u.output.address === this.vestingAddress)
+      .flatMap(u => u.output.amount.filter(a => a.unit.startsWith(this.receipt.policyId) && a.quantity === "1"));
+    return minted.length === receiptUnits.length && receiptUnits.every(unit => minted.some(a => a.unit === unit))
+      ? "confirmed" : "pending";
+  }
+
   /**
-   * Build ONE tx creating `grants` (1..n): a vesting output per grant holding
-   * its receipt, the fee to the treasury (tagged with the seed), and the
-   * receipt mint. Returns the unsigned tx: `await tx.sign(); await tx.submit()`.
+   * Preview an ordered request without signing. Mesh carries forward change and excludes
+   * spent inputs, so even the previews have distinct seeds. After each confirmation,
+   * refresh the plan for the remaining rows before requesting the next signature.
    */
-  async createGrants(
-    wallet: TxWallet,
-    grants: GrantInput[],
-    opts: { nowMs?: number } = {},
-  ): Promise<{ tx: BuiltTx; receiptUnits: string[]; fee: bigint; seed: OutRef }> {
-    if (grants.length === 0) throw new Error("No grants");
+  async planGrants(wallet: TxWallet, grants: GrantInput[], opts: { nowMs?: number } = {}): Promise<GrantBatch[]> {
+    if (!grants.length) throw new Error("No grants");
+    const batches: GrantBatch[] = [];
+    const after: BuiltTx[] = [];
+    for (let start = 0; start < grants.length;) {
+      let count = Math.min(MAX_GRANTS_PER_TX, grants.length - start);
+      while (true) {
+        try {
+          const batch = await this.buildBatch(wallet, grants.slice(start, start + count), opts, after, start);
+          batches.push(batch);
+          after.push(batch.tx);
+          start += count;
+          break;
+        } catch (error) {
+          if (!exceedsBudget(error)) throw error;
+          if (count === 1) throw singleGrantError(start, error);
+          count--;
+        }
+      }
+    }
+    return batches;
+  }
+
+  /** Build one checked transaction. Use planGrants for larger requests. */
+  async createGrants(wallet: TxWallet, grants: GrantInput[], opts: { nowMs?: number } = {}): Promise<GrantBatch> {
+    if (!grants.length) throw new Error("No grants");
+    if (grants.length > MAX_GRANTS_PER_TX)
+      throw new Error(`At most ${MAX_GRANTS_PER_TX} grants per transaction. Use planGrants to split this request.`);
+    try {
+      return await this.buildBatch(wallet, grants, opts, [], 0);
+    } catch (error) {
+      if (!exceedsBudget(error)) throw error;
+      if (grants.length === 1) throw singleGrantError(0, error);
+      throw new Error("Batch exceeds the transaction budget. Use planGrants to split this request.", { cause: error });
+    }
+  }
+
+  private async buildBatch(
+    wallet: TxWallet, grants: GrantInput[], opts: { nowMs?: number }, after: BuiltTx[], start: number,
+  ): Promise<GrantBatch> {
     const now = opts.nowMs ?? Date.now();
     const until = now + this.txTtlMs;
     const gap = this.deployment.receipt.minRecoveryGapMs;
 
     const payer = await this.builder.readPayer(wallet);
-    const seedUtxo = payer.utxos[0];
+    const spent = new Set(after.flatMap(tx => tx.inputs.map(u => u.txHash + "#" + u.outputIndex)));
+    const seedUtxo = after.at(-1)?.change[0] ??
+      payer.utxos.find(u => !spent.has(u.txHash + "#" + u.outputIndex));
     if (!seedUtxo) throw new Error("The wallet has no UTxOs");
     const seed: OutRef = { txHash: seedUtxo.txHash, outputIndex: seedUtxo.outputIndex };
     const locker: Credential = { kind: "key", hash: keyHashOf(payer.changeAddress) };
 
-    const settings = await this.readFeeSettings();
+    const [settings, params] = await Promise.all([
+      this.readFeeSettings(), this.provider.fetchProtocolParameters(Number.NaN),
+    ]);
     const fee = this.feeFor(settings.current, grants);
 
     const receiptUnits: string[] = [];
-    const origins: [string, ReceiptOrigin][] = [];
+    let lockedLovelace = 0n;
     const grantOutputs = grants.map((g, i) => {
-      if (!(g.startTime < g.endTime)) throw new Error(`Grant ${i}: start must be before end`);
+      if (!(g.startTime < g.endTime)) throw new Error(`Grant ${start + i + 1}: start must be before end`);
       const minRec = minRecoveryTime(g.endTime, until, gap);
       // Default: the on-chain minimum + 1 s margin for slot rounding.
       const recoveryTime = g.recoveryTime ?? minRec + 1_000;
       if (recoveryTime < minRec)
-        throw new Error(`Grant ${i}: recoveryTime must be >= ${new Date(minRec).toISOString()}`);
+        throw new Error(`Grant ${start + i + 1}: recoveryTime must be >= ${new Date(minRec).toISOString()}`);
       const name = receiptName(seed, i);
       receiptUnits.push(this.receipt.policyId + name);
       const datum: VestingDatum = {
@@ -373,17 +477,25 @@ export class OchreClient {
         endTime: g.endTime,
         recoveryTime,
       };
-      origins.push([this.receipt.policyId + name, { address: this.vestingAddress, datumKey: datumKey(datum) }]);
       const value: Record<string, bigint> = {};
       for (const a of datum.vesting) value[unitOf(a)] = a.total;
-      // Scheduled ada below the floor gets min-UTxO room (on-chain cap allows it);
-      // no scheduled ada: leave lovelace out and the builder adds the minimum.
-      if (value.lovelace !== undefined && value.lovelace < GRANT_MIN_LOVELACE) value.lovelace = GRANT_MIN_LOVELACE;
-      return output({
+      const makeOutput = () => output({
         address: this.vestingAddress,
         value,
         datum: { type: "inline", data: vestingDatumToData(datum) },
       });
+      const minimum = minCoin(makeOutput(), params);
+      const cap = BigInt(this.deployment.receipt.lovelaceCap);
+      const scheduled = value.lovelace ?? 0n;
+      if (minimum > cap && minimum > scheduled)
+        throw new Error(
+          `Grant ${start + i + 1}: minimum ${minimum} lovelace exceeds the ${cap} cap. ` +
+          "Schedule at least the minimum ADA or reduce the number or size of tokens.",
+        );
+      const floor = scheduled > 0n && scheduled < GRANT_MIN_LOVELACE ? GRANT_MIN_LOVELACE : scheduled;
+      value.lovelace = minimum > floor ? minimum : floor;
+      lockedLovelace += value.lovelace;
+      return makeOutput();
     });
 
     const tx = await this.builder.build(
@@ -403,11 +515,12 @@ export class OchreClient {
         }),
         validity({ until }),
       ],
-      { payer: wallet },
+      { payer: wallet, after },
     );
-    // We know where these receipts start: no lookup needed (indexers may lag).
-    for (const [unit, origin] of origins) this.origins.set(unit, origin);
-    return { tx, receiptUnits, fee, seed };
+    checkGrantBudget(tx, params);
+    // A preview or declined signature is not evidence of a mint. Only cache
+    // origins read from the chain in receiptOrigin().
+    return { tx, receiptUnits, fee, seed, networkFee: tx.fee, lockedLovelace };
   }
 
   /**
@@ -489,13 +602,27 @@ export class OchreClient {
    */
   async claim(wallet: TxWallet, grant: Grant, opts: { nowMs?: number } = {}): Promise<BuiltTx> {
     // A little in the past: the node checks `from` against its (lagging) tip.
-    const validFrom = (opts.nowMs ?? Date.now()) - 60_000;
+    const from = (opts.nowMs ?? Date.now()) - 60_000;
+    const validFrom = this.builder.timeAt(this.builder.slotAt(from, "down"));
+    // Price the exact continuation, including the unchanged inline datum. Large
+    // token bundles can require more than the usual 3 ADA even late in vesting.
+    const remainder = requiredRemainder(grant.datum, validFrom);
+    let minUtxoLovelace = GRANT_MIN_LOVELACE;
+    if (remainder.length) {
+      const continuation = output({
+        address: grant.utxo.output.address,
+        value: Object.fromEntries(remainder.map(a => [unitOf(a), a.total])),
+        datum: { type: "inline", data: vestingDatumToData(grant.datum) },
+      });
+      const minimum = minCoin(continuation, await this.provider.fetchProtocolParameters(Number.NaN));
+      if (minimum > minUtxoLovelace) minUtxoLovelace = minimum;
+    }
     return this.builder.build(
       claimParts({
         vestingUtxo: grant.utxo,
         datum: grant.datum,
         validFrom,
-        minUtxoLovelace: GRANT_MIN_LOVELACE,
+        minUtxoLovelace,
       }),
       { payer: wallet },
     );

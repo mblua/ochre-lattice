@@ -147,7 +147,7 @@ export async function main(argv: string[]): Promise<void> {
     case "grant": {
       const [beneficiary, ada, minutes] = args;
       const now = Date.now();
-      const { tx, receiptUnits, fee } = await client.createGrants(await employer(), [
+      const { tx, receiptUnits, fee, networkFee, lockedLovelace } = await client.createGrants(await employer(), [
         {
           beneficiary: need(beneficiary, "<beneficiary>"),
           assets: [{ unit: "lovelace", quantity: BigInt(Math.round(Number(ada) * 1e6)) }],
@@ -155,6 +155,9 @@ export async function main(argv: string[]): Promise<void> {
           endTime: now + Number(minutes ?? 60) * 60_000,
         },
       ]);
+      console.log("Grant preview (lovelace)", {
+        locked: lockedLovelace, protocolFee: fee, networkFee, total: lockedLovelace + fee + networkFee,
+      });
       await tx.sign();
       await tx.submit();
       console.log(`Grant tx ${tx.txHash} · fee ${Number(fee) / 1e6} ADA · receipt ${receiptUnits[0]}`);
