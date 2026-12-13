@@ -1,4 +1,5 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
+import { TxPlanError } from "@meshsdk/core";
 import { computeFee as clientComputeFee, type Grant as ClientGrant, type OchreDeployment } from "ochre-lattice-off-chain";
 import { describe, expect, it, vi } from "vitest";
 import { computeFee } from "../lib/fee";
@@ -155,6 +156,28 @@ describe("live api over a fake client", () => {
     expect(raw.findGrant).toHaveBeenCalledOnce();
     expect(raw.claim.mock.calls[1][1].utxo.input.txHash).toBe("bb".repeat(32));
   });
+  it("keeps a declined claim out of submission and confirmation and retries the same output", async () => {
+    const original = rawGrant();
+    const before = structuredClone(original);
+    const { client, raw, tx } = fakeClient({ listGrants: async () => [original] });
+    const api = createLiveApiFromClient(client);
+    const beneficiary = wallet(BEN_KEY);
+    const [grant] = await api.listGrantsForBeneficiary(beneficiary);
+    tx.sign.mockRejectedValueOnce(new TxPlanError("SIGN_DECLINED", "the signer declined to sign", { cause: { code: 2 } }));
+
+    await expect(api.claim(beneficiary, grant)).rejects.toMatchObject({ message: "You declined the signature in your wallet." });
+    expect(tx.submit).not.toHaveBeenCalled();
+    await api.awaitConfirmation(tx.txHash); // A rejected signature must not register a pending transaction.
+    expect(tx.awaitInclusion).not.toHaveBeenCalled();
+    expect(original).toEqual(before);
+    expect(grant).toEqual(fromClientGrant(before));
+
+    await expect(api.claim(beneficiary, grant)).resolves.toEqual({ txHash: tx.txHash });
+    expect(raw.findGrant).not.toHaveBeenCalled();
+    expect(raw.claim.mock.calls[1][1].utxo).toEqual(before.utxo);
+    expect(tx.sign).toHaveBeenCalledTimes(2);
+    expect(tx.submit).toHaveBeenCalledOnce();
+  });
   it("lists by every wallet key (multi-address wallets), with one scan", async () => {
     const { client, raw } = fakeClient();
     const api = createLiveApiFromClient(client);
@@ -194,8 +217,10 @@ describe("live api over a fake client", () => {
     await expect(api.awaitConfirmation(txHash)).rejects.toThrow(/collateral/);
   });
   it("turns CIP-30 errors into readable messages", () => {
-    expect(walletError({ code: 2, info: "user declined sign tx" }).message).toMatch(/declined/);
+    expect(walletError({ code: 2, info: "user declined sign tx" }).message).toBe("You declined the signature in your wallet.");
     expect(walletError({ code: -1, info: "boom" }).message).toBe("boom");
+    const failure = new TxPlanError("SIGNER_FAILED", "request cancelled by service", { details: { reason: "error" } });
+    expect(walletError(failure)).toBe(failure);
   });
 });
 
