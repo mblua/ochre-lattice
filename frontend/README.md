@@ -9,14 +9,16 @@
 
 ## Run it (one command)
 
-From the repo root:
+Follow the [one-time preprod setup](../README.md#one-time-setup) to configure
+keyless Koios or your own provider key. From the repository root run
 
 ```bash
-cp frontend/.env.example frontend/.env.local   # then edit: your own preprod provider key
-just app                                       # http://localhost:5173
+just app
 ```
 
-`just app` builds the contract blueprint (Aiken) and the off-chain client, then starts the dev server. Needs [Aiken](https://aiken-lang.org), Node 22+ and [just](https://just.systems). (`just -f frontend/Justfile dev` starts only the dev server, for when both are already built.)
+In Chrome, open the **Local** URL Vite prints, usually [localhost:5173](http://localhost:5173).
+
+`just app` builds the contract blueprint (Aiken) and the off-chain client, then starts the dev server. Needs [Aiken](https://aiken-lang.org), Node 22.12+ and [just](https://just.systems). (`just -f frontend/Justfile dev` starts only the dev server, for when both are already built.)
 
 With no `.env.local`, the app starts in **mock mode** (demo data, nothing sent on chain, a "demo wallet" button).
 
