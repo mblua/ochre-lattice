@@ -22,6 +22,8 @@ export interface ConnectedWallet {
    * `keyHash` first. Multi-address wallets can receive a grant at any of them.
    */
   keyHashes: string[];
+  /** Stable across change-address rotation for wallets that expose it. */
+  rewardAddress?: string;
 }
 
 interface InjectedWallet {
@@ -65,7 +67,18 @@ export async function connectWallet(id: string): Promise<ConnectedWallet> {
   const address = toBech32(await api.getChangeAddress());
   const keyHash = paymentKeyHash(address);
   if (!keyHash) throw new Error("The wallet's change address has no key credential");
-  return { id, name: w.name ?? id, api, address, keyHash, keyHashes: await walletKeyHashes(api, keyHash) };
+  const keyHashes = await walletKeyHashes(api, keyHash);
+  return { id, name: w.name ?? id, api, address, keyHash, keyHashes, rewardAddress: await walletRewardAddress(api) };
+}
+
+export async function walletRewardAddress(api: object): Promise<string | undefined> {
+  const wallet = api as { getRewardAddresses?: () => Promise<string[]> };
+  try {
+    const addresses = await wallet.getRewardAddresses?.();
+    return addresses?.find((a) => /^[ef]0[0-9a-f]{56}$/i.test(a))?.toLowerCase();
+  } catch {
+    return undefined;
+  }
 }
 
 /** Change-address key first, then the keys of the wallet's used addresses (CIP-30 getUsedAddresses). */

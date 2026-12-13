@@ -23,3 +23,5 @@ against: if the code and the spec disagree, one of them is wrong.
 
 - [`grants.md`](grants.md): Salaria — grant vesting with an on-chain fee
   receipt, built on the contracts-library linear vesting and settings.
+- [Grant budget](grant-budget.md) records transaction sizes and execution
+  costs for creation, partial claims and final payouts on Yaci.

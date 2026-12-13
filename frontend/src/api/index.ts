@@ -11,7 +11,7 @@ export async function createApi(cfg: AppConfig): Promise<OchreApi> {
     return createLiveApi(cfg);
   }
   const { createMockApi } = await import("./mock");
-  return createMockApi();
+  return createMockApi({ storage: window.localStorage });
 }
 
 export type { OchreApi } from "./types";

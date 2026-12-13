@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { addressFromKeyHash, checkBeneficiaryAddress, paymentKeyHash, toBech32 } from "../wallet/address";
-import { demoWallet } from "../wallet/cip30";
+import { demoWallet, walletRewardAddress } from "../wallet/cip30";
 import { createMockApi } from "./mock";
 import type { GrantInput } from "./types";
 import { grantProblems, MIN_RECOVERY_GAP_MS, minRecoveryTime, TX_WINDOW_MS } from "./validate";
@@ -56,7 +56,9 @@ describe("mock api", () => {
     let now = T;
     const api = createMockApi({ now: () => now, latencyMs: 0 });
     const employer = demoWallet();
-    const res = await api.createGrants(employer, [grant(), grant({ adaLovelace: 50_000_000n })]);
+    const inputs = [grant(), grant({ adaLovelace: 50_000_000n })];
+    const [preview] = await api.planGrants(employer, inputs);
+    const res = await api.createGrants(employer, inputs, { preview, confirmedReceipts: [], beforeSubmit() {} });
     expect(res.receiptUnits).toHaveLength(2);
     expect(res.feeLovelace).toBe(10_000_000n + 300_000n);
 
@@ -82,7 +84,8 @@ describe("mock api", () => {
       adaLovelace: 2_000_000n,
       token: { policyId: "cd".repeat(28), assetName: "01", quantity: 10n },
     });
-    await api.createGrants(wallet, [input]);
+    const [preview] = await api.planGrants(wallet, [input]);
+    await api.createGrants(wallet, [input], { preview, confirmedReceipts: [], beforeSubmit() {} });
     const current = async () => (await api.listGrantsByReceipt(wallet))[0];
     expect((await current()).assets[0]).toMatchObject({ total: 2_000_000n, locked: 3_000_000n });
     now = T + 5_460_000;
@@ -93,9 +96,18 @@ describe("mock api", () => {
     await api.claim(wallet, await current());
     expect((await current()).assets.map((a) => a.locked)).toEqual([0n, 0n]);
   });
-  it("rejects too many grants", async () => {
+  it("floors fees per transaction and rejects oversized direct submissions", async () => {
     const api = createMockApi({ now: () => T, latencyMs: 0 });
-    await expect(api.createGrants(demoWallet(), [grant(), grant(), grant(), grant()])).rejects.toThrow(/At most 3/);
+    const inputs = Array.from({ length: 4 }, () => grant({ adaLovelace: 3_000_499n }));
+    const first = await api.planGrants(demoWallet(), inputs.slice(0, 3));
+    const plan = await api.planGrants(demoWallet(), inputs);
+    expect(first).toHaveLength(1);
+    expect(plan.map((b) => b.count)).toEqual([3, 1]);
+    expect(plan.map((b) => b.feeLovelace)).toEqual([15_018_002n, 5_006_000n]);
+    expect(plan[0]).toEqual(first[0]);
+    await expect(api.createGrants(demoWallet(), inputs, {
+      preview: plan[0], confirmedReceipts: [], beforeSubmit() {},
+    })).rejects.toThrow(/At most 3/);
   });
 });
 
@@ -109,4 +121,11 @@ describe("walletKeyHashes", () => {
     expect(await walletKeyHashes({}, A)).toEqual([A]);
     expect(await walletKeyHashes({ getUsedAddresses: async () => Promise.reject(new Error("no")) }, A)).toEqual([A]);
   });
+});
+
+it("uses a testnet reward address when available and tolerates wallet refusal", async () => {
+  const reward = "e0" + "ab".repeat(28);
+  expect(await walletRewardAddress({ getRewardAddresses: async () => ["bad", reward] })).toBe(reward);
+  expect(await walletRewardAddress({ getRewardAddresses: async () => { throw new Error("denied"); } })).toBeUndefined();
+  expect(await walletRewardAddress({})).toBeUndefined();
 });

@@ -6,6 +6,7 @@
  */
 import { BlockfrostProvider, KoiosProvider, TxPlanError } from "@meshsdk/core";
 import {
+  MAX_GRANTS_PER_TX,
   OchreClient,
   type FeeSettingsView,
   type Grant as ClientGrant,
@@ -15,9 +16,9 @@ import {
 import type { AppConfig } from "../config";
 import type { FeeSettings } from "../lib/fee";
 import type { ConnectedWallet } from "../wallet/cip30";
-import type { Grant, GrantInput, OchreApi } from "./types";
-import { CONFIRM_TIMEOUT_MS, MAX_GRANTS_PER_TX, TxNotConfirmedError } from "./types";
-import { grantProblems } from "./validate";
+import type { Grant, GrantBatch, GrantInput, OchreApi } from "./types";
+import { CONFIRM_TIMEOUT_MS, TxNotConfirmedError, TxScriptFailedError } from "./types";
+import { validateGrants, verifyBatch } from "./batches";
 import { KOIOS_PROXY_PATH, koiosMintTxOf } from "./koios";
 
 // Mesh needs an absolute URL. Only local Vite dev/preview serves this proxy.
@@ -115,12 +116,28 @@ export function walletError(e: unknown): Error {
 /** The subset of OchreClient the adapter uses (lets tests pass a fake). */
 export type ClientLike = Pick<
   OchreClient,
-  "readFeeSettings" | "minRecoveryTime" | "createGrants" | "listGrants" | "findGrant" | "claim"
+  "readFeeSettings" | "minRecoveryTime" | "planGrants" | "grantStatus" | "createGrants" | "listGrants" | "findGrant" | "claim"
 >;
 
 function cip30(wallet: ConnectedWallet) {
   if (!wallet.api) throw new Error("Connect a real wallet (the demo wallet only works in mock mode)");
   return wallet.api;
+}
+
+type BuiltBatch = Awaited<ReturnType<ClientLike["createGrants"]>>;
+
+function quote(batch: BuiltBatch, settings: FeeSettingsView): GrantBatch {
+  const { txHash, outputIndex } = settings.utxo.input;
+  if (!batch.tx.referenceInputs.some((ref) => ref.txHash === txHash && ref.outputIndex === outputIndex)) {
+    throw new Error("Fee settings changed during the build. Refresh the preview.");
+  }
+  return {
+    count: batch.receiptUnits.length,
+    settingsRef: `${txHash}#${outputIndex}`,
+    feeLovelace: batch.fee,
+    networkFee: batch.networkFee,
+    lockedLovelace: batch.lockedLovelace,
+  };
 }
 
 export function createLiveApiFromClient(client: ClientLike): OchreApi {
@@ -144,21 +161,48 @@ export function createLiveApiFromClient(client: ClientLike): OchreApi {
       return fromFeeView(await client.readFeeSettings());
     },
 
-    async createGrants(wallet, inputs) {
-      if (inputs.length === 0) throw new Error("Add at least one grant");
-      if (inputs.length > MAX_GRANTS_PER_TX) throw new Error(`At most ${MAX_GRANTS_PER_TX} grants per transaction`);
-      const now = Date.now();
-      inputs.forEach((g, i) => {
-        const p = grantProblems(g, now, (e, n) => client.minRecoveryTime(e, n));
-        if (p.length) throw new Error(`Grant ${i + 1}: ${p.join("; ")}`);
-      });
-      const api = cip30(wallet);
+    maxGrantsPerTx: MAX_GRANTS_PER_TX,
+    async grantStatus({ txHash, receiptUnits, recovery }) {
+      const status = await client.grantStatus(txHash, receiptUnits, recovery);
+      if (status !== "pending") pending.delete(txHash);
+      return status;
+    },
+
+    async planGrants(wallet, inputs) {
+      const nowMs = Date.now();
+      validateGrants(inputs, nowMs, (e, n) => client.minRecoveryTime(e, n));
       try {
-        const { tx, receiptUnits, fee } = await client.createGrants(api, inputs.map(toClientInput), { nowMs: now });
+        const batches = await client.planGrants(cip30(wallet), inputs.map(toClientInput), { nowMs });
+        const settings = await client.readFeeSettings();
+        const units = batches.flatMap((b) => b.receiptUnits);
+        if (new Set(units).size !== inputs.length || units.length !== inputs.length ||
+            batches.some((b) => !b.receiptUnits.length || b.receiptUnits.length > MAX_GRANTS_PER_TX)) {
+          throw new Error("The preview must include one unique receipt per grant.");
+        }
+        return batches.map((b) => quote(b, settings));
+      } catch (e) {
+        throw walletError(e);
+      }
+    },
+
+    async createGrants(wallet, inputs, approval) {
+      if (inputs.length > MAX_GRANTS_PER_TX) throw new Error(`At most ${MAX_GRANTS_PER_TX} grants per transaction`);
+      const nowMs = Date.now();
+      validateGrants(inputs, nowMs, (e, n) => client.minRecoveryTime(e, n));
+      try {
+        const built = await client.createGrants(cip30(wallet), inputs.map(toClientInput), { nowMs });
+        const { tx, receiptUnits, fee, networkFee, lockedLovelace, seed } = built;
+        const fresh = quote(built, await client.readFeeSettings());
+        verifyBatch(approval, { ...fresh, count: inputs.length }, receiptUnits);
+        const payer = tx.inputs.find((u) => u.txHash === seed.txHash && u.outputIndex === seed.outputIndex);
+        const invalidHereafter = tx.validity?.invalidHereafter;
+        const recovery = payer && invalidHereafter !== undefined ? { seed, address: payer.address, invalidHereafter } : undefined;
+        const result = { txHash: tx.txHash, receiptUnits, feeLovelace: fee, networkFee, lockedLovelace, recovery };
         await tx.sign();
+        approval.beforeSubmit(result);
         await tx.submit();
         pending.set(tx.txHash, { tx });
-        return { txHash: tx.txHash, receiptUnits, feeLovelace: fee };
+        return result;
       } catch (e) {
         throw walletError(e);
       }
@@ -190,7 +234,7 @@ export function createLiveApiFromClient(client: ClientLike): OchreApi {
         if (code === "SCRIPT_FAILED") {
           if (entry.input) submittedInputs.delete(entry.input);
           pending.delete(txHash);
-          throw new Error("The transaction landed but a script failed; the collateral was taken. Nothing else changed.");
+          throw new TxScriptFailedError();
         }
         throw walletError(e);
       }

@@ -97,6 +97,36 @@ negative.
 Claim and recover are the library's `Claim` / `Cancel`; our policy does not
 run there.
 
+### Creating a batch in the client
+
+The client supports up to three grants per transaction. This limit does not
+change the minting policy. See [devnet measurements](grant-budget.md) for
+the coverage of CARDANO-07 and CARDANO-08.
+
+1. `planGrants` tries the next three rows in order, or fewer if the request
+   is shorter. Each balanced transaction spends its own seed. Mesh excludes
+   previous inputs and can spend previous change. Each preview references the
+   active Settings output and rounds its own percentage fee.
+2. The client reserves 10% of each active network limit for transaction size,
+   memory and CPU steps. The size check includes the unsigned CBOR and room
+   for each required key signature. A capacity failure shortens the batch by
+   one row. An individual grant must fit intact. Invalid data, unavailable
+   providers and insufficient funds stop the preview.
+3. The network minimum depends on the actual output, including its token
+   names and inline datum. If it exceeds both the scheduled ADA and the
+   policy cap, the client rejects that grant before signing. A partial claim
+   recalculates the minimum for the remaining assets with the same datum.
+4. The employer reviews all recipients and costs. Each approval rebuilds one
+   batch and checks Settings and fees against the preview. Only confirmed
+   transactions advance the request. The next preview uses the remaining
+   rows and the wallet's current UTxOs. Preview receipt IDs can change until
+   the wallet signs.
+5. The browser saves a signed transaction's hash and expected receipts
+   before submission. After a reload it checks the hash before allowing a
+   retry. A failed script or a missing transaction past expiry by 120 slots
+   with its seed still unspent permits retrying those rows. A timeout alone
+   leaves the batch pending. Progress belongs to that browser and account.
+
 ## Invariants
 
 - Every grant with a receipt was checked on-chain at creation (rule 3) and

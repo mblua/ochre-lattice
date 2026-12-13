@@ -1,5 +1,5 @@
 /**
- * Mock API: demo data kept in browser memory. No chain calls, nothing signed.
+ * Mock API: demo data kept in the browser. No chain calls, nothing signed.
  * Lets the screens be built and tested before the on-chain API exists.
  * Like the real API, it only ever returns receipt-backed grants.
  */
@@ -8,9 +8,13 @@ import { claimAmounts, type GrantAsset } from "../lib/vesting";
 import { addressFromKeyHash } from "../wallet/address";
 import type { ConnectedWallet } from "../wallet/cip30";
 import { paymentKeyHash } from "../wallet/address";
-import { grantProblems, MIN_RECOVERY_GAP_MS, minRecoveryTime } from "./validate";
-import type { CreateGrantsResult, Grant, GrantInput, OchreApi } from "./types";
-import { MAX_GRANTS_PER_TX } from "./types";
+import { MIN_RECOVERY_GAP_MS, minRecoveryTime } from "./validate";
+import type { GrantBatch, Grant, GrantInput, OchreApi } from "./types";
+import { validateGrants, verifyBatch } from "./batches";
+import { encode, decode } from "./storage";
+
+const MAX_GRANTS_PER_TX = 3;
+const DEMO_KEY = "salaria:mock:grants:v1";
 
 /** Fake receipt policy id used only by the mock. */
 export const MOCK_RECEIPT_POLICY = "0c4e" + "00".repeat(26);
@@ -27,13 +31,17 @@ export interface MockOptions {
   now?: () => number;
   /** Simulated latency in ms. */
   latencyMs?: number;
+  storage?: Storage;
 }
 
 export function createMockApi(opts: MockOptions = {}): OchreApi {
   const now = opts.now ?? (() => Date.now());
   const latency = opts.latencyMs ?? 600;
-  const grants: Grant[] = [];
-  const seededFor = new Set<string>();
+  type MockGrant = Grant & { creationHash: string };
+  const stored = (): MockGrant[] => decode(opts.storage?.getItem(DEMO_KEY) ?? "[]");
+  const grants = stored();
+  const persist = () => opts.storage?.setItem(DEMO_KEY, encode(grants));
+  const seededFor = new Set(grants.filter((g) => g.lockerKeyHash === DEMO_EMPLOYER_KEY).map((g) => g.beneficiaryKeyHash));
   const t0 = now();
 
   const settings: FeeSettings = {
@@ -42,7 +50,7 @@ export function createMockApi(opts: MockOptions = {}): OchreApi {
     nextApplyMs: t0 + 24 * 3_600_000, // preprod apply_delay = 1 day
   };
 
-  function addGrant(input: GrantInput, lockerKeyHash: string, txHash: string, index: number): Grant {
+  function makeGrant(input: GrantInput, lockerKeyHash: string, txHash: string, index: number): MockGrant {
     const assets: GrantAsset[] = [];
     const locked = input.adaLovelace < GRANT_MIN_LOVELACE ? GRANT_MIN_LOVELACE : input.adaLovelace;
     assets.push({ policyId: "", assetName: "", total: input.adaLovelace, locked });
@@ -50,7 +58,8 @@ export function createMockApi(opts: MockOptions = {}): OchreApi {
       const { policyId, assetName, quantity } = input.token;
       assets.push({ policyId, assetName, total: quantity, locked: quantity });
     }
-    const g: Grant = {
+    return {
+      creationHash: txHash,
       receiptUnit: MOCK_RECEIPT_POLICY + randomHex(28),
       utxo: { txHash, outputIndex: index },
       beneficiaryKeyHash: paymentKeyHash(input.beneficiaryAddress) ?? "",
@@ -61,8 +70,6 @@ export function createMockApi(opts: MockOptions = {}): OchreApi {
       endMs: input.endMs,
       recoveryMs: input.recoveryMs,
     };
-    grants.push(g);
-    return g;
   }
 
   /** Give a fresh wallet one grant that is already vesting, so the beneficiary screen has data. */
@@ -70,7 +77,7 @@ export function createMockApi(opts: MockOptions = {}): OchreApi {
     if (seededFor.has(w.keyHash)) return;
     seededFor.add(w.keyHash);
     const t = now();
-    addGrant(
+    grants.push(makeGrant(
       {
         beneficiaryAddress: w.address,
         adaLovelace: 120_000_000n,
@@ -82,7 +89,18 @@ export function createMockApi(opts: MockOptions = {}): OchreApi {
       DEMO_EMPLOYER_KEY,
       randomHex(32),
       0,
-    );
+    ));
+  }
+
+  function quote(inputs: GrantInput[]): GrantBatch {
+    const fee = computeFee(inputs.map((g) => g.adaLovelace), settings.current);
+    return {
+      count: inputs.length,
+      settingsRef: "demo",
+      feeLovelace: fee.total,
+      networkFee: 200_000n, // Simulated network fee per transaction.
+      lockedLovelace: inputs.reduce((sum, g) => sum + (g.adaLovelace < GRANT_MIN_LOVELACE ? GRANT_MIN_LOVELACE : g.adaLovelace), 0n),
+    };
   }
 
   return {
@@ -95,21 +113,40 @@ export function createMockApi(opts: MockOptions = {}): OchreApi {
       return structuredClone(settings);
     },
 
-    async createGrants(wallet, inputs): Promise<CreateGrantsResult> {
-      if (inputs.length === 0) throw new Error("Add at least one grant");
+    maxGrantsPerTx: MAX_GRANTS_PER_TX,
+
+    async planGrants(_wallet, inputs) {
+      validateGrants(inputs, now(), minRecoveryTime);
+      const batches = [];
+      for (let i = 0; i < inputs.length; i += MAX_GRANTS_PER_TX) {
+        batches.push(quote(inputs.slice(i, i + MAX_GRANTS_PER_TX)));
+      }
+      return batches;
+    },
+
+    async createGrants(wallet, inputs, approval) {
       if (inputs.length > MAX_GRANTS_PER_TX) throw new Error(`At most ${MAX_GRANTS_PER_TX} grants per transaction`);
-      inputs.forEach((g, i) => {
-        const p = grantProblems(g, now());
-        if (p.length) throw new Error(`Grant ${i + 1}: ${p.join("; ")}`);
-      });
+      validateGrants(inputs, now(), minRecoveryTime);
       await sleep(latency);
       const txHash = randomHex(32);
-      const created = inputs.map((g, i) => addGrant(g, wallet.keyHash, txHash, i));
-      return {
-        txHash,
-        receiptUnits: created.map((g) => g.receiptUnit),
-        feeLovelace: computeFee(inputs.map((g) => g.adaLovelace), settings.current).total,
-      };
+      const created = inputs.map((g, i) => makeGrant(g, wallet.keyHash, txHash, i));
+      const receiptUnits = created.map((g) => g.receiptUnit);
+      const fresh = quote(inputs);
+      verifyBatch(approval, fresh, receiptUnits);
+      const { feeLovelace, networkFee, lockedLovelace } = fresh;
+      const result = { txHash, receiptUnits, feeLovelace, networkFee, lockedLovelace };
+      approval.beforeSubmit(result);
+      opts.storage?.setItem(DEMO_KEY, encode([...grants, ...created]));
+      grants.push(...created);
+      return result;
+    },
+
+    async grantStatus({ txHash, receiptUnits }) {
+      // The mock ledger is written atomically. Only a missing durable write proves failure.
+      const ledger = opts.storage ? stored() : grants;
+      const units = ledger.filter((g) => g.creationHash === txHash).map((g) => g.receiptUnit);
+      if (!units.length) return opts.storage ? "failed" : "pending";
+      return receiptUnits.every((unit) => units.includes(unit)) ? "confirmed" : "pending";
     },
 
     async listGrantsByReceipt(wallet) {
@@ -138,6 +175,7 @@ export function createMockApi(opts: MockOptions = {}): OchreApi {
       const txHash = randomHex(32);
       g.assets.forEach((a, i) => (a.locked = amounts[i].remaining));
       g.utxo = { txHash, outputIndex: 0 };
+      persist();
       return { txHash };
     },
   };

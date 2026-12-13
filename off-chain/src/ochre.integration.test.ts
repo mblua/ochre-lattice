@@ -1,7 +1,18 @@
 import { existsSync } from "node:fs";
 
 import { config as loadDotenv } from "dotenv";
-import { MeshWallet, mint, output, referenceInput, spend, validity, YaciProvider } from "@meshsdk/core";
+import {
+  type BuiltTx,
+  MeshWallet,
+  minCoin,
+  mint,
+  output,
+  referenceInput,
+  resolveNativeScriptHash,
+  spend,
+  validity,
+  YaciProvider,
+} from "@meshsdk/core";
 import { vestingDatumToData, type VestingDatum } from "@contracts-library/meshjs";
 import { describe, expect, it } from "vitest";
 
@@ -12,6 +23,7 @@ import {
   hasBundledBlueprint,
   keyHashOf,
   launchOchre,
+  MAX_GRANTS_PER_TX,
   mintReceiptsRedeemer,
   OchreClient,
   outRefToData,
@@ -119,36 +131,42 @@ const TTL = 60_000; // inside the devnet's short time horizon
 const GAP = 2_592_000_000; // same as preprod (audit condition)
 const CAP = 5_000_000;
 
+async function setup(funding = "5000") {
+  const provider = new YaciProvider(indexerUrl, adminUrl);
+  const network = await resolveNetwork(
+    { network: "preview", networkId: 0, provider: { kind: "yaci", url: indexerUrl, adminUrl }, mnemonic: [] },
+    provider,
+  );
+  const admin = await newWallet(provider, ["10", "200"]);
+  const employer = await newWallet(provider, ["10", funding]);
+  const beneficiary = await newWallet(provider, ["10", "50"]);
+  const treasury = (await newWallet(provider, [])).address;
+
+  // ---- launch fee Settings (admin)
+  const fee0: FeeConfig = { feeBps: 20, flatFeeLovelace: 5n * ADA, treasury };
+  const applyDelayMs = 20_000;
+  const launched = await launchOchre({
+    provider,
+    network,
+    networkName: "devnet",
+    networkId: 0,
+    adminWallet: admin.wallet,
+    feeConfig: fee0,
+    applyDelayMs,
+    lovelaceCap: CAP,
+    minRecoveryGapMs: GAP,
+  });
+  await send(launched.tx);
+  await confirmed(provider, launched.tx.txHash);
+  const client = new OchreClient({ provider, network, deployment: launched.deployment, txTtlMs: TTL });
+  expect((await client.readFeeSettings()).current).toEqual(fee0);
+
+  return { provider, network, admin, employer, beneficiary, treasury, fee0, launched, client };
+}
+
 (canRun ? describe : describe.skip)("Salaria on a Yaci devnet", () => {
   it("launch → grants → list → claim → propose/apply fee, and rejects bad txs", async () => {
-    const provider = new YaciProvider(indexerUrl, adminUrl);
-    const network = await resolveNetwork(
-      { network: "preview", networkId: 0, provider: { kind: "yaci", url: indexerUrl, adminUrl }, mnemonic: [] },
-      provider,
-    );
-    const admin = await newWallet(provider, ["10", "200"]);
-    const employer = await newWallet(provider, ["10", "5000"]);
-    const beneficiary = await newWallet(provider, ["10", "50"]);
-    const treasury = (await newWallet(provider, [])).address;
-
-    // ---- launch fee Settings (admin)
-    const fee0: FeeConfig = { feeBps: 20, flatFeeLovelace: 5n * ADA, treasury };
-    const applyDelayMs = 20_000;
-    const launched = await launchOchre({
-      provider,
-      network,
-      networkName: "devnet",
-      networkId: 0,
-      adminWallet: admin.wallet,
-      feeConfig: fee0,
-      applyDelayMs,
-      lovelaceCap: CAP,
-      minRecoveryGapMs: GAP,
-    });
-    await send(launched.tx);
-    await confirmed(provider, launched.tx.txHash);
-    const client = new OchreClient({ provider, network, deployment: launched.deployment, txTtlMs: TTL });
-    expect((await client.readFeeSettings()).current).toEqual(fee0);
+    const { provider, network, admin, employer, beneficiary, treasury, fee0, launched, client } = await setup();
 
     // ---- a batch of two grants in one tx
     const now = Date.now();
@@ -310,6 +328,156 @@ const CAP = 5_000_000;
       const units = (await c.listGrantsForBeneficiary(beneficiary.wallet)).map((g) => g.receiptUnit);
       expect(units).not.toContain(unit0);
       expect(units).toContain(created.receiptUnits[1]);
+    }
+  }, 900_000);
+});
+
+(canRun ? describe : describe.skip)("Grant budget on Yaci", () => {
+  it("measures signed batches and their partial and final claims", async () => {
+    const { provider, employer, beneficiary, client } = await setup("50000");
+    const params = await provider.fetchProtocolParameters();
+    const { maxTxSize, maxTxExSteps, maxTxExMem, coinsPerUtxoSize } = params;
+    console.log("Grant budget limits", { maxTxSize, maxTxExSteps, maxTxExMem, coinsPerUtxoSize });
+
+    async function measure(stage: string, tx: BuiltTx) {
+      await tx.sign({ partial: false });
+      const signed = tx.signedTx!;
+      const bytes = signed.length / 2;
+      const actions = await provider.evaluateTx(signed);
+      const cpu = actions.reduce((sum, action) => sum + action.budget.steps, 0);
+      const memory = actions.reduce((sum, action) => sum + action.budget.mem, 0);
+      const { steps, mem } = tx.exUnits;
+      console.log(stage, { bytes, cpu, memory });
+      expect(cpu).toBeGreaterThan(0);
+      expect(memory).toBeGreaterThan(0);
+      expect(BigInt(cpu)).toBeLessThanOrEqual(steps);
+      expect(BigInt(memory)).toBeLessThanOrEqual(mem);
+      expect(bytes * 10).toBeLessThanOrEqual(maxTxSize * 9);
+      expect(steps * 10n).toBeLessThanOrEqual(BigInt(maxTxExSteps) * 9n);
+      expect(mem * 10n).toBeLessThanOrEqual(BigInt(maxTxExMem) * 9n);
+      await tx.submit();
+      await confirmed(provider, tx.txHash);
+    }
+
+    expect(MAX_GRANTS_PER_TX).toBe(3);
+    const count = MAX_GRANTS_PER_TX;
+    // Distinct native policies with the same signer. The repetition changes
+    // the policy ID without introducing other wallets or key witnesses.
+    const keyHash = keyHashOf(employer.address);
+    const tokens = Array.from({ length: 9 }, (_, i) => {
+      const script = {
+        type: "all" as const,
+        scripts: Array.from({ length: i + 1 }, () => ({ type: "sig" as const, keyHash })),
+      };
+      const name = (16 + i).toString(16).repeat(32);
+      return { script, name, unit: resolveNativeScriptHash(script) + name, quantity: 10_000_000_000n };
+    });
+    expect(new Set(tokens.map((a) => a.unit.slice(0, 56))).size).toBe(9);
+    // The first four tokens fund both the mixed and token-only batches.
+    const issue = await client.builder.build(
+      tokens.map(({ script, name, quantity }, i) =>
+        mint.native({ script, assets: { [name]: quantity * BigInt(i < 4 ? 2 * count : count) } }),
+      ),
+      { payer: employer.wallet },
+    );
+    await send(issue);
+    await confirmed(provider, issue.txHash);
+
+    // Use a whole slot and an exact midpoint, even if indexing is slow.
+    const t = Math.floor(Date.now() / 1000) * 1000;
+    const timing = { beneficiary: beneficiary.address, startTime: t - 180_000, endTime: t + 60_000 };
+    const ada = { unit: "lovelace", quantity: 100n * ADA };
+    const wideAda = { unit: "lovelace", quantity: 10_000n * ADA };
+
+    // Match the real receipt width. This is a size probe, never submitted.
+    function minimum(n: number) {
+      const bundle = grantBundle(tokens.slice(0, n), client.receipt.policyId, "00".repeat(32));
+      const datum = vestingDatumToData({
+        ...timing,
+        beneficiary: { kind: "key", hash: keyHashOf(beneficiary.address) },
+        locker: { kind: "key", hash: keyHash },
+        recoveryTime: timing.endTime + GAP,
+        vesting: bundle,
+      });
+      const value = Object.fromEntries(bundle.map((a) => [a.policyId + a.assetName, a.total]));
+      return minCoin(output({ address: client.vestingAddress, datum: { type: "inline", data: datum }, value }), params);
+    }
+    const minima = { nine: minimum(9), five: minimum(5), four: minimum(4) };
+    console.log("Token-only minimum lovelace", minima);
+    expect(minima.nine).toBeGreaterThan(BigInt(CAP));
+    expect(minima.five).toBeGreaterThan(BigInt(CAP));
+    expect(minima.four).toBeLessThanOrEqual(BigInt(CAP));
+
+    await expect(client.createGrants(employer.wallet, [{ ...timing, assets: tokens }])).rejects.toThrow(
+      /minimum.*lovelace.*cap/i,
+    );
+
+    const exits = [];
+    const seen = new Set<string>();
+    for (const [label, assets] of [
+      ["ADA", [ada]],
+      ["wide", [wideAda, ...tokens.slice(0, 8)]],
+      ["tokens", tokens.slice(0, 4)],
+    ] as const) {
+      const grants = Array.from({ length: count }, () => ({ ...timing, assets: [...assets] }));
+      const request = [...grants, { ...timing, assets: [ada] }];
+      if (label === "ADA") {
+        await expect(client.createGrants(employer.wallet, request)).rejects.toThrow(/at most 3 grants/i);
+      }
+      const plan = await client.planGrants(employer.wallet, label === "ADA" ? request : grants);
+      expect(plan.map((b) => b.receiptUnits.length)).toEqual(label === "ADA" ? [count, 1] : [count]);
+      const batch = plan[0];
+      expect(batch.networkFee).toBe(batch.tx.fee);
+      expect(batch.fee).toBe(client.feeFor((await client.readFeeSettings()).current, grants));
+      await measure(label + " create", batch.tx);
+      expect(await client.grantStatus(batch.tx.txHash, batch.receiptUnits)).toBe("confirmed");
+      expect(batch.receiptUnits).toHaveLength(count);
+      const indexed = await client.listGrantsByReceipt(employer.wallet);
+      for (const [i, unit] of batch.receiptUnits.entries()) {
+        expect(unit).toBe(client.receipt.policyId + receiptName(batch.seed, i));
+        expect(seen.has(unit)).toBe(false);
+        seen.add(unit);
+        const matches = indexed.filter((g) => g.receiptUnit === unit);
+        expect(matches).toHaveLength(1);
+        expect(matches[0].utxo.input.txHash).toBe(batch.tx.txHash);
+      }
+      if (label === "ADA") {
+        // Resume from the confirmed prefix, discarding the old unsigned tail.
+        expect(new Set(plan.flatMap((b) => b.receiptUnits)).size).toBe(request.length);
+        const resumed = await client.planGrants(employer.wallet, request.slice(batch.receiptUnits.length));
+        expect(resumed).toHaveLength(1);
+        const [tail] = resumed;
+        expect(tail.receiptUnits).toHaveLength(1);
+        expect(tail.fee).toBe(client.feeFor((await client.readFeeSettings()).current, [request[count]]));
+        await measure("ADA resumed", tail.tx);
+        expect(await client.grantStatus(tail.tx.txHash, tail.receiptUnits)).toBe("confirmed");
+        const actual = (await client.listGrantsByReceipt(employer.wallet)).map((g) => g.receiptUnit);
+        expect(actual.sort()).toEqual([...batch.receiptUnits, ...tail.receiptUnits].sort());
+        seen.add(tail.receiptUnits[0]);
+      }
+      const unit = batch.receiptUnits[0];
+      const before = (await client.findGrant(unit))!;
+      const partial = await client.claim(beneficiary.wallet, before, { nowMs: t });
+      await measure(label + " partial", partial);
+      const after = (await client.findGrant(unit))!;
+      expect(after.utxo.input.txHash).toBe(partial.txHash);
+      expect(after.datum).toEqual(before.datum);
+      expect(after.assets).toHaveLength(assets.length);
+      for (const asset of after.assets) expect(asset.locked).toBe(asset.total / 2n);
+      exits.push({ label, after });
+    }
+
+    // The client's lower bound lags wall time by 60 s.
+    await wait(Math.max(0, timing.endTime + 65_000 - Date.now()));
+    for (const { label, after } of exits) {
+      const full = await client.claim(beneficiary.wallet, after);
+      await measure(label + " final", full);
+      const payouts = await provider.fetchUTxOs(full.txHash);
+      const receipts = payouts.flatMap((u) =>
+        u.output.address === beneficiary.address ? u.output.amount.filter((a) => a.unit === after.receiptUnit) : [],
+      );
+      expect(receipts).toMatchObject([{ unit: after.receiptUnit, quantity: "1" }]);
+      expect(await client.findGrant(after.receiptUnit)).toBeUndefined();
     }
   }, 900_000);
 });
