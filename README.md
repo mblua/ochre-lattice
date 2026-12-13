@@ -48,6 +48,47 @@ just build-off-chain
 just test-off-chain
 ```
 
+### Recover an overdue grant
+
+Run `just build` first. Use the [network configuration](#network) and a
+gitignored `off-chain/.env` based on `off-chain/.env.example`. For recovery,
+`MNEMONIC` must belong to the locker who created the grant. Fund that wallet
+for fees and collateral. Run these commands from the repository root.
+
+```bash
+just -f off-chain/Justfile list
+just -f off-chain/Justfile recover <receiptUnit>
+```
+
+Copy the receipt unit from `list`, which also prints the recovery deadline
+in UTC. Recovery starts at the first slot **strictly after** that deadline.
+Check the network, destination and all remaining quantities before typing
+`recover`. This sends the entire balance of the current grant, including
+the receipt and any unclaimed vested funds, to the locker’s change address.
+The locker pays the network fee separately. If a claim spends that input
+first, run the command again and review the new balance.
+
+### Close Settings permanently
+
+**Burning the Settings NFT permanently stops new grants under this deployment.**
+Beneficiaries can still claim existing grants. Keep the deployment record.
+Test closure only on disposable devnet Settings, never on the shared preprod
+deployment.
+
+```bash
+just -f off-chain/Justfile close-settings
+```
+
+The CLI needs its usual `MNEMONIC` configuration and the separate
+`ADMIN_MNEMONIC` for the Settings administrator. Check the network and
+type the exact Settings policy ID from the intended deployment record
+(`deployments/devnet.json` for local testing). Both commands require an
+interactive terminal and abort before signing on a mismatched answer.
+
+For an automated test with disposable wallets and a short recovery gap,
+run `CARDANO_INIT_REQUIRE_DEVNET=1 just test` with Yaci DevKit installed.
+See [grant transitions](spec/grants.md#transactions) for the on-chain rules.
+
 ## Devnet: Yaci DevKit
 
 The `devnet/` directory runs a local throwaway chain via Yaci DevKit. `just test-integration` spins it up, runs an integration smoke test, and tears it down; `just -f devnet/Justfile dev` starts a persistent devnet that off-chain components connect to automatically (via `.env`).

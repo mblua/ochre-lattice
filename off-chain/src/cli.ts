@@ -8,9 +8,13 @@
 //   npx tsx src/cli.ts grant <beneficiary> <ada> <minutes>   # one ADA grant vesting over <minutes>
 //   npx tsx src/cli.ts list
 //   npx tsx src/cli.ts claim <receiptUnit>         # as BENEFICIARY_MNEMONIC
+//   npx tsx src/cli.ts recover <receiptUnit>       # as MNEMONIC, review payout before signing
+//   npx tsx src/cli.ts close-settings              # as ADMIN_MNEMONIC, irreversible
 //   npx tsx src/cli.ts propose <feeBps> <flatAda>  # as ADMIN_MNEMONIC
 //   npx tsx src/cli.ts apply                       # as ADMIN_MNEMONIC
 
+import { createInterface } from "node:readline/promises";
+import { pathToFileURL } from "node:url";
 import { output, TxBuilder } from "@meshsdk/core";
 
 import { hasBundledBlueprint, keyHashOf, launchOchre, assertSafeReceiptParams, type FeeConfig } from "./contract.js";
@@ -45,7 +49,19 @@ function need<T>(v: T | undefined, what: string): T {
   return v;
 }
 
-async function main(argv: string[]): Promise<void> {
+async function confirm(expected: string): Promise<string> {
+  if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error("Confirmation requires an interactive terminal");
+  const terminal = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    const answer = await terminal.question(`Type "${expected}" to sign and submit: `);
+    if (answer !== expected) throw new Error("Cancelled without signing");
+    return answer;
+  } finally {
+    terminal.close();
+  }
+}
+
+export async function main(argv: string[]): Promise<void> {
   const [cmd = "status", ...args] = argv;
   if (!hasBundledBlueprint()) {
     console.log("No blueprint bundled. Build the on-chain component first: just -f ../on-chain/Justfile build");
@@ -145,8 +161,11 @@ async function main(argv: string[]): Promise<void> {
       break;
     }
     case "list":
-      for (const g of await client.listGrants())
-        console.log(g.receiptUnit, g.utxo.input.txHash + "#" + g.utxo.input.outputIndex, g.assets);
+      for (const g of await client.listGrants()) {
+        const date = new Date(g.datum.recoveryTime);
+        const deadline = Number.isNaN(date.getTime()) ? `${g.datum.recoveryTime} ms` : date.toISOString();
+        console.log(g.receiptUnit, g.utxo.input.txHash + "#" + g.utxo.input.outputIndex, deadline, g.assets);
+      }
       break;
     case "claim": {
       const wallet = await walletFromMnemonic(need(env.beneficiaryMnemonic, "BENEFICIARY_MNEMONIC"), provider, env.networkId);
@@ -156,6 +175,30 @@ async function main(argv: string[]): Promise<void> {
       await tx.sign();
       await tx.submit();
       console.log(`Claim tx ${tx.txHash}`);
+      break;
+    }
+    case "recover": {
+      const receipt = need(args[0], "<receiptUnit>");
+      const { tx, assets, destination } = await client.recover(await employer(), receipt);
+      console.log(`Recover grant ${receipt} on ${net} to ${destination}`);
+      console.log("Remaining assets including the receipt (wallet pays the network fee separately):");
+      for (const asset of assets) console.log(`  ${asset.quantity} ${asset.unit}`);
+      await confirm("recover");
+      await tx.sign();
+      await tx.submit();
+      console.log(`Recovery tx ${tx.txHash}`);
+      break;
+    }
+    case "close-settings": {
+      const { policyId } = deployment.settings;
+      console.log(`Close Settings on ${net} (policy ID ${policyId}).`);
+      console.log("Burning this NFT permanently stops new grants under this deployment. Existing grants remain claimable.");
+      const confirmedPolicy = await confirm(policyId);
+      const admin = await walletFromMnemonic(need(env.adminMnemonic, "ADMIN_MNEMONIC"), provider, env.networkId);
+      const tx = await client.closeSettings(admin, confirmedPolicy);
+      await tx.sign();
+      await tx.submit();
+      console.log(`Settings closure tx ${tx.txHash}`);
       break;
     }
     case "propose":
@@ -180,7 +223,9 @@ async function main(argv: string[]): Promise<void> {
   }
 }
 
-main(process.argv.slice(2)).catch((err) => {
-  console.error(err instanceof Error ? err.message : err);
-  process.exit(1);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main(process.argv.slice(2)).catch((err) => {
+    console.error(err instanceof Error ? err.message : err);
+    process.exitCode = 1;
+  });
+}
