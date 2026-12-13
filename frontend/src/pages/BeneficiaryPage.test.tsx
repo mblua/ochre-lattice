@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
+import { TxPlanError } from "@meshsdk/core";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import { walletError } from "../api/live";
 import { BeneficiaryPage } from "./BeneficiaryPage";
 
 const startMs = 1_797_114_720_000;
@@ -172,4 +174,30 @@ it("lets a manual refresh supersede a hung request without resubmitting", async 
   expect(claimButton().disabled).toBe(false);
   expect(screen.getAllByRole("cell").map((c) => c.textContent)).toEqual(["30 ₳", "15.05 ₳", "12 ₳", "0.05 ₳"]);
   expect(api.claim).toHaveBeenCalledOnce();
+});
+
+it("shows a wallet cancellation, keeps the grant visible and enables another attempt", async () => {
+  vi.spyOn(Date, "now").mockReturnValue(startMs + 300_000);
+  const eligible = partial(20_000_000n, "cc");
+  const before = structuredClone(eligible);
+  api.listGrantsForBeneficiary.mockResolvedValue([eligible]);
+  api.claim.mockRejectedValue(walletError(new TxPlanError("SIGN_DECLINED", "the signer declined to sign")));
+  render(<BeneficiaryPage />);
+  const button = await screen.findByRole("button", { name: "Claim vested amount" });
+  const balances = () => screen.getAllByRole("cell").map((cell) => cell.textContent);
+  const initial = balances();
+  expect(initial).toEqual(["30 ₳", "15 ₳", "10 ₳", "2 ₳"]);
+
+  for (const attempt of [1, 2]) {
+    fireEvent.click(button);
+    expect(button.textContent).toBe("Waiting for your wallet…");
+    expect(button.hasAttribute("disabled")).toBe(true);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect((await screen.findByRole("alert")).textContent).toBe("You declined the signature in your wallet.");
+    expect(claimButton().disabled).toBe(false);
+    expect(api.claim).toHaveBeenNthCalledWith(attempt, wallet, before);
+    expect(balances()).toEqual(initial);
+  }
+  expect(api.awaitConfirmation).not.toHaveBeenCalled();
+  expect(api.listGrantsForBeneficiary).toHaveBeenCalledOnce();
 });
