@@ -52,6 +52,14 @@ list: _install
 claim receipt: _install
     npx tsx src/cli.ts claim {{receipt}}
 
+# Preview and recover the entire overdue grant (MNEMONIC, locker only).
+recover receipt: _install
+    npx tsx src/cli.ts recover {{quote(receipt)}}
+
+# Burn the Settings NFT permanently (ADMIN_MNEMONIC, interactive confirmation).
+close-settings: _install
+    npx tsx src/cli.ts close-settings
+
 # Propose a fee change (ADMIN_MNEMONIC); apply it after the delay.
 propose bps flat_ada: _install
     npx tsx src/cli.ts propose {{bps}} {{flat_ada}}

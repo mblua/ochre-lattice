@@ -46,7 +46,7 @@ export type OchreEnv = {
   provider: ProviderConfig;
   /** Deployer / demo employer (pays, creates grants). */
   mnemonic: string[];
-  /** Settings admin (propose/apply only). Optional. */
+  /** Settings admin (propose/apply/close). Optional. */
   adminMnemonic?: string[];
   /** Demo beneficiary. Optional. */
   beneficiaryMnemonic?: string[];

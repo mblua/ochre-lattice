@@ -24,7 +24,7 @@ v0.2.0 (preview, **not audited**):
 |---|---|
 | Employer (locker) | Creates grants; may recover what is left after `recovery_time`. |
 | Beneficiary | Claims vested funds (library `Claim`). |
-| Admin | Proposes and applies fee changes (Settings `propose_auth`/`apply_auth`). |
+| Admin | Proposes and applies fee changes. Can close Settings with `apply_auth`. |
 | Treasury | Receives fees. Address is in the fee config. |
 
 ## Assets
@@ -92,10 +92,52 @@ negative.
 | Claim (beneficiary) | grant | – | continuation (same datum, rest + receipt), payout | – |
 | Propose fee (admin) | Settings UTxO | – | Settings UTxO with `next`, `next_apply` | – |
 | Apply fee (admin, after `next_apply`) | Settings UTxO | – | Settings UTxO with `current = next` | – |
-| Recover (employer, after `recovery_time`) | grant | – | anything | – |
+| Recover (locker, strictly after `recovery_time`) | live grant | – | client returns all remaining assets to the locker | – |
+| Close Settings (admin) | Settings UTxO | – | change to admin, no successor | burn 1 Settings NFT |
 
 Claim and recover are the library's `Claim` / `Cancel`; our policy does not
-run there.
+run there. For a key locker, `Cancel` requires the locker's signature and a
+finite lower validity bound strictly greater than `recovery_time`. The client
+starts at the first slot after that instant. The validator lets the locker
+choose the destination. The client pays the full current UTxO (including
+the receipt, any extra lovelace and native tokens) to the locker’s change
+address in a separate output. The wallet funds the network fee.
+
+`Close` consumes the authenticated Settings input with the admin signature
+and `Burn` destroys its unique NFT. The original launch seed is spent, so
+the NFT cannot be reissued. New receipt mints lose their required reference
+input. Existing grants still support both `Claim` and `Cancel` independently
+of Settings.
+
+### Creating a batch in the client
+
+The client supports up to three grants per transaction. This limit does not
+change the minting policy. See [devnet measurements](grant-budget.md) for
+the coverage of CARDANO-07 and CARDANO-08.
+
+1. `planGrants` tries the next three rows in order, or fewer if the request
+   is shorter. Each balanced transaction spends its own seed. Mesh excludes
+   previous inputs and can spend previous change. Each preview references the
+   active Settings output and rounds its own percentage fee.
+2. The client reserves 10% of each active network limit for transaction size,
+   memory and CPU steps. The size check includes the unsigned CBOR and room
+   for each required key signature. A capacity failure shortens the batch by
+   one row. An individual grant must fit intact. Invalid data, unavailable
+   providers and insufficient funds stop the preview.
+3. The network minimum depends on the actual output, including its token
+   names and inline datum. If it exceeds both the scheduled ADA and the
+   policy cap, the client rejects that grant before signing. A partial claim
+   recalculates the minimum for the remaining assets with the same datum.
+4. The employer reviews all recipients and costs. Each approval rebuilds one
+   batch and checks Settings and fees against the preview. Only confirmed
+   transactions advance the request. The next preview uses the remaining
+   rows and the wallet's current UTxOs. Preview receipt IDs can change until
+   the wallet signs.
+5. The browser saves a signed transaction's hash and expected receipts
+   before submission. After a reload it checks the hash before allowing a
+   retry. A failed script or a missing transaction past expiry by 120 slots
+   with its seed still unspent permits retrying those rows. A timeout alone
+   leaves the batch pending. Progress belongs to that browser and account.
 
 ## Invariants
 
@@ -122,6 +164,4 @@ run there.
   finished grant again; its funds are claimable at once by the beneficiary.
 - A script beneficiary needs a registered stake credential to claim.
 - Fee changes need an admin `Apply` transaction after `apply_delay`.
-- Closing the Settings (library `Close`) would stop new grants forever;
-  existing grants are unaffected.
 - contracts-library v0.2.0 is a preview and is not audited.

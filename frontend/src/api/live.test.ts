@@ -46,22 +46,38 @@ const rawGrant = (txHash = "aa".repeat(32)): ClientGrant =>
     ],
   }) as unknown as ClientGrant;
 
+const settings = { txHash: "ab".repeat(32), outputIndex: 1 };
+const preview = {
+  settingsRef: `${settings.txHash}#1`, count: 1, feeLovelace: 5_200_000n,
+  lockedLovelace: 100_000_000n, networkFee: 250_000n,
+};
+const approval = { preview, confirmedReceipts: [], beforeSubmit() {} };
+
 function fakeClient(over: Partial<ClientLike> = {}) {
   const tx = {
+    referenceInputs: [settings],
+    inputs: [{ txHash: "00", outputIndex: 0, address: "payer" }],
+    validity: { invalidHereafter: 1234 },
     sign: vi.fn(async () => {}),
     submit: vi.fn(async () => "x"),
     awaitInclusion: vi.fn(async (_o?: { timeoutMs?: number }) => ({ txHash: "f0".repeat(32) })),
     txHash: "f0".repeat(32),
   };
+  const built = {
+    tx, receiptUnits: [RECEIPT], fee: preview.feeLovelace, seed: { txHash: "00", outputIndex: 0 },
+    lockedLovelace: preview.lockedLovelace, networkFee: preview.networkFee,
+  };
   const client = {
+    grantStatus: vi.fn(async () => "pending"),
+    planGrants: vi.fn(async () => [built]),
     readFeeSettings: vi.fn(async () => ({
-      utxo: {},
+      utxo: { input: settings },
       current: { feeBps: 20, flatFeeLovelace: 5_000_000n, treasury: "addr_test1t" },
       next: null,
       nextApplyMs: null,
     })),
     minRecoveryTime: vi.fn((end: number, now: number = Date.now()) => Math.max(end, now + 600_000) + MIN_RECOVERY_GAP_MS),
-    createGrants: vi.fn(async () => ({ tx, receiptUnits: [RECEIPT], fee: 5_200_000n, seed: { txHash: "00", outputIndex: 0 } })),
+    createGrants: vi.fn(async () => built),
     listGrants: vi.fn(async () => [rawGrant()]),
     findGrant: vi.fn(async () => rawGrant("bb".repeat(32))),
     claim: vi.fn(async () => tx),
@@ -128,17 +144,71 @@ describe("live api over a fake client", () => {
   it("creates grants: validates, signs, submits, returns hash + receipts + fee", async () => {
     const { client, raw, tx } = fakeClient();
     const api = createLiveApiFromClient(client);
-    const res = await api.createGrants(wallet(EMP_KEY), [input()]);
-    expect(res).toEqual({ txHash: tx.txHash, receiptUnits: [RECEIPT], feeLovelace: 5_200_000n });
+    const [quote] = await api.planGrants(wallet(EMP_KEY), [input()]);
+    expect(quote).toEqual(preview);
+    expect(tx.sign).not.toHaveBeenCalled();
+    const beforeSubmit = vi.fn();
+    const res = await api.createGrants(wallet(EMP_KEY), [input()], { ...approval, preview: quote, beforeSubmit });
+    expect(beforeSubmit).toHaveBeenCalledWith(res);
+    expect(tx.sign).toHaveBeenCalledBefore(beforeSubmit);
+    expect(beforeSubmit).toHaveBeenCalledBefore(tx.submit);
+    expect(res).toEqual({
+      txHash: tx.txHash, receiptUnits: [RECEIPT], feeLovelace: 5_200_000n,
+      lockedLovelace: 100_000_000n, networkFee: 250_000n,
+      recovery: { seed: { txHash: "00", outputIndex: 0 }, address: "payer", invalidHereafter: 1234 },
+    });
     expect(tx.sign).toHaveBeenCalledOnce();
     expect(tx.submit).toHaveBeenCalledOnce();
     expect(raw.createGrants.mock.calls[0][1][0].beneficiary).toBe(addressFromKeyHash(BEN_KEY));
   });
+  it.each([
+    { settingsRef: "old#1" }, { networkFee: 1n }, { feeLovelace: 1n }, { lockedLovelace: 1n }, { count: 2 },
+  ])("requires a new review when the approved quote is stale (%o)", async (change) => {
+    const { client, tx } = fakeClient();
+    const api = createLiveApiFromClient(client);
+    await expect(api.createGrants(wallet(EMP_KEY), [input()], {
+      ...approval, preview: { ...preview, ...change },
+    })).rejects.toThrow(/changed/);
+    expect(tx.sign).not.toHaveBeenCalled();
+  });
+
+  it("rejects a reused receipt and a settings change during the rebuild", async () => {
+    const { client, tx } = fakeClient();
+    const api = createLiveApiFromClient(client);
+    await expect(api.createGrants(wallet(EMP_KEY), [input()], {
+      ...approval, confirmedReceipts: [RECEIPT],
+    })).rejects.toThrow(/wallet has not refreshed/);
+    tx.referenceInputs = [{ ...settings, outputIndex: 2 }];
+    await expect(api.createGrants(wallet(EMP_KEY), [input()], approval)).rejects.toThrow(/changed during/);
+    expect(tx.sign).not.toHaveBeenCalled();
+  });
+
+  it("does not submit on wallet rejection or failed persistence", async () => {
+    const { client, tx } = fakeClient();
+    const api = createLiveApiFromClient(client);
+    const beforeSubmit = vi.fn(() => { throw new Error("storage full"); });
+    const send = () => api.createGrants(wallet(EMP_KEY), [input()], { ...approval, beforeSubmit });
+    tx.sign.mockRejectedValueOnce(new TxPlanError("SIGN_DECLINED", "declined"));
+    await expect(send()).rejects.toThrow("You declined the signature in your wallet.");
+    expect(beforeSubmit).not.toHaveBeenCalled();
+    await expect(send()).rejects.toThrow("storage full");
+    expect(tx.submit).not.toHaveBeenCalled();
+  });
+
+  it("checks the chain after a reload even without an in-memory transaction", async () => {
+    const { client, raw, tx } = fakeClient();
+    const result = await createLiveApiFromClient(client).createGrants(wallet(EMP_KEY), [input()], approval);
+    const api = createLiveApiFromClient(client);
+    expect(await api.grantStatus(result)).toBe("pending");
+    expect(raw.grantStatus).toHaveBeenCalledWith(tx.txHash, [RECEIPT], result.recovery);
+    expect(tx.awaitInclusion).not.toHaveBeenCalled();
+  });
+
   it("rejects a recovery time below the client's minimum before building", async () => {
     const { client, raw } = fakeClient();
     const api = createLiveApiFromClient(client);
     const g = input();
-    await expect(api.createGrants(wallet(EMP_KEY), [{ ...g, recoveryMs: g.endMs + 1000 }])).rejects.toThrow(/30 days/);
+    await expect(api.createGrants(wallet(EMP_KEY), [{ ...g, recoveryMs: g.endMs + 1000 }], approval)).rejects.toThrow(/30 days/);
     expect(raw.createGrants).not.toHaveBeenCalled();
   });
   it("refuses the demo wallet", async () => {
@@ -246,14 +316,14 @@ describe("live api over a fake client", () => {
     const api = createLiveApiFromClient(client);
     await api.awaitConfirmation("ab".repeat(32)); // unknown tx: nothing to wait for
     expect(tx.awaitInclusion).not.toHaveBeenCalled();
-    const { txHash } = await api.createGrants(wallet(EMP_KEY), [input()]);
+    const { txHash } = await api.createGrants(wallet(EMP_KEY), [input()], approval);
     await api.awaitConfirmation(txHash);
     expect(tx.awaitInclusion).toHaveBeenCalledWith({ timeoutMs: CONFIRM_TIMEOUT_MS });
     await api.awaitConfirmation(txHash); // confirmed txs are forgotten
     expect(tx.awaitInclusion).toHaveBeenCalledOnce();
 
     tx.awaitInclusion.mockRejectedValueOnce(Object.assign(new Error("t"), { code: "CONFIRM_TIMEOUT" }));
-    await api.createGrants(wallet(EMP_KEY), [input()]);
+    await api.createGrants(wallet(EMP_KEY), [input()], approval);
     await expect(api.awaitConfirmation(txHash)).rejects.toBeInstanceOf(TxNotConfirmedError);
     tx.awaitInclusion.mockRejectedValueOnce(Object.assign(new Error("s"), { code: "SCRIPT_FAILED" }));
     await expect(api.awaitConfirmation(txHash)).rejects.toThrow(/collateral/);

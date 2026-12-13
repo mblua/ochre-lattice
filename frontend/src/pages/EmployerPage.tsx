@@ -1,10 +1,13 @@
 import { useId, useMemo, useState } from "react";
 import { useApp } from "../AppContext";
-import { MAX_GRANTS_PER_TX, type CreateGrantsResult, type GrantInput } from "../api/types";
+import type { GrantInput } from "../api/types";
+import { GrantReview } from "./GrantReview";
+import { openProgress, type GrantProgress } from "./grantProgress";
+import type { ConnectedWallet } from "../wallet/cip30";
 import { grantProblems } from "../api/validate";
-import { NeedWallet, TxLink } from "../components/common";
-import { useAsync, useTx } from "../hooks";
-import { computeFee, formatBps, GRANT_MIN_LOVELACE } from "../lib/fee";
+import { NeedWallet } from "../components/common";
+import { useAsync } from "../hooks";
+import { formatBps, GRANT_MIN_LOVELACE } from "../lib/fee";
 import { datetimeLocalToMs, formatAda, formatTime, msToDatetimeLocal, parseAda, parseQuantity } from "../lib/format";
 
 interface Row {
@@ -67,58 +70,78 @@ function toInput(r: Row, minRecovery: MinRecovery): { input: GrantInput | null; 
 }
 
 export function EmployerPage() {
+  const { api, wallet } = useApp();
   return (
     <section aria-labelledby="employer-h">
       <h2 id="employer-h">Create grants</h2>
       <p className="lead">
-        Lock ADA (and optionally a token) for up to {MAX_GRANTS_PER_TX} people in one transaction. Each grant carries a Salaria receipt NFT
-        that proves it was created and paid for here.
+        Add grants for as many people as you need. Review and sign one transaction at a time,
+        with up to {api.maxGrantsPerTx} grants each. Every grant gets its own receipt NFT.
       </p>
       <NeedWallet>
-        <EmployerForm />
+        {wallet && <EmployerRequest key={api.mode + wallet.keyHash} wallet={wallet} />}
       </NeedWallet>
     </section>
   );
 }
 
-function EmployerForm() {
-  const { api, wallet } = useApp();
+function EmployerRequest({ wallet }: { wallet: ConnectedWallet }) {
+  const { api } = useApp();
+  const [store] = useState(() => openProgress(api.mode, wallet));
+  const [progress, setProgress] = useState(store?.initial);
+  const [editing, setEditing] = useState(!progress);
+  const [error, setError] = useState("");
+
+  if (!store) return <p role="alert" className="error">Cannot read saved grant progress. Check browser storage before continuing.</p>;
+
+  const save = (next: GrantProgress | null) => {
+    store.save(next);
+    setProgress(next);
+    setError("");
+  };
+
+  if (!editing && progress) {
+    return <GrantReview wallet={wallet} progress={progress} store={store} save={save} edit={() => setEditing(true)} />;
+  }
+
+  return (
+    <>
+      <EmployerForm initial={progress?.remaining} preview={(remaining) => {
+        try {
+          save({ remaining, confirmed: progress?.confirmed ?? [], pending: null });
+          setEditing(false);
+        } catch (e) {
+          setError(`Cannot save grant progress. ${e instanceof Error ? e.message : String(e)}`);
+        }
+      }} />
+      {error && <p className="error" role="alert">{error}</p>}
+    </>
+  );
+}
+
+function toRow(g: GrantInput): Row {
+  return {
+    key: nextKey++, beneficiary: g.beneficiaryAddress, ada: formatAda(g.adaLovelace),
+    withToken: !!g.token, policyId: g.token?.policyId ?? "", assetName: g.token?.assetName ?? "",
+    quantity: g.token?.quantity.toString() ?? "",
+    start: msToDatetimeLocal(g.startMs), end: msToDatetimeLocal(g.endMs), recovery: msToDatetimeLocal(g.recoveryMs),
+  };
+}
+
+function EmployerForm({ initial, preview }: { initial?: GrantInput[]; preview: (inputs: GrantInput[]) => void }) {
+  const { api } = useApp();
   const fees = useAsync(() => api.readFeeSettings(), [api]);
   const minRec = api.minRecoveryTime;
-  const [rows, setRows] = useState<Row[]>(() => [newRow(minRec)]);
-  const tx = useTx(api.awaitConfirmation);
-  const [result, setResult] = useState<CreateGrantsResult | null>(null);
+  const [rows, setRows] = useState<Row[]>(() => initial?.length ? initial.map(toRow) : [newRow(minRec)]);
   const [showErrors, setShowErrors] = useState(false);
-
   const parsed = useMemo(() => rows.map((r) => toInput(r, minRec)), [rows, minRec]);
   const allValid = parsed.every((p) => p.input && p.problems.length === 0);
-  const fee = useMemo(() => {
-    if (!fees.data) return null;
-    const totals = parsed.map((p) => p.input?.adaLovelace ?? 0n);
-    return computeFee(totals, fees.data.current);
-  }, [parsed, fees.data]);
-
-  // Estimate token-only outputs. The builder calculates their actual minimum.
-  const lockedLovelace = parsed.reduce((s, p) => {
-    const ada = p.input?.adaLovelace ?? 0n;
-    return s + (ada < GRANT_MIN_LOVELACE ? GRANT_MIN_LOVELACE : ada);
-  }, 0n);
-
   const update = (key: number, patch: Partial<Row>) => setRows((rs) => rs.map((r) => (r.key === key ? { ...r, ...patch } : r)));
 
-  async function submit(e: React.FormEvent) {
+  function submit(e: React.FormEvent) {
     e.preventDefault();
     setShowErrors(true);
-    if (!allValid || !wallet || tx.busy) return;
-    setResult(null);
-    const inputs = parsed.map((p) => p.input!);
-    await tx.run(async () => {
-      const res = await api.createGrants(wallet, inputs);
-      setResult(res);
-      setRows([newRow(minRec)]);
-      setShowErrors(false);
-      return res;
-    });
+    if (allValid) preview(parsed.map((p) => p.input!));
   }
 
   return (
@@ -134,74 +157,32 @@ function EmployerForm() {
           onRemove={() => setRows((rs) => rs.filter((x) => x.key !== r.key))}
         />
       ))}
-      {rows.length < MAX_GRANTS_PER_TX && (
-        <button type="button" className="btn btn-ghost" onClick={() => setRows((rs) => [...rs, newRow(minRec)])}>
-          + Add another grant
-        </button>
-      )}
-
+      <button type="button" className="btn btn-ghost" onClick={() => setRows((rs) => [...rs, newRow(minRec)])}>
+        + Add another grant
+      </button>
       <div className="card fee" aria-live="polite">
-        <h3>Fee</h3>
+        <h3>Protocol fee</h3>
         {fees.loading && <p className="muted">Loading fee settings…</p>}
-        {fees.error && <p className="error">Could not load fee settings: {fees.error}</p>}
-        {fees.data && fee && (
+        {fees.error && <p className="error">Could not load fee settings. {fees.error}</p>}
+        {fees.data && (
           <>
-            <dl className="kv">
-              <dt>
-                Flat fee ({formatAda(fees.data.current.flatFeeLovelace)} ₳ × {fee.grants})
-              </dt>
-              <dd>{formatAda(fee.flatPart)} ₳</dd>
-              <dt>
-                {formatBps(fees.data.current.feeBps)} of {formatAda(fee.adaLocked)} ₳ scheduled
-              </dt>
-              <dd>{formatAda(fee.percentPart)} ₳</dd>
-              <dt className="strong">Protocol fee</dt>
-              <dd className="strong">{formatAda(fee.total)} ₳</dd>
-              <dt>Estimated wallet cost</dt>
-              <dd>{formatAda(fee.total + lockedLovelace)} ₳ + network fee</dd>
-            </dl>
+            <p>{formatAda(fees.data.current.flatFeeLovelace)} ₳ per grant plus {formatBps(fees.data.current.feeBps)} of scheduled ADA per transaction.</p>
             <p className="muted small">
-              Grants with scheduled ADA lock at least {formatAda(GRANT_MIN_LOVELACE)} ₳. Token-only grants pay the flat fee and lock a
-              network minimum estimated here at {formatAda(GRANT_MIN_LOVELACE)} ₳. Extra ADA is outside the vesting schedule.
+              Grants with scheduled ADA lock at least {formatAda(GRANT_MIN_LOVELACE)} ₳. Token-only grants lock the network minimum.
+              Extra ADA is outside the vesting schedule.
             </p>
             {fees.data.next && fees.data.nextApplyMs !== null && (
               <p className="notice">
-                Fee change pending: {formatBps(fees.data.next.feeBps)} + {formatAda(fees.data.next.flatFeeLovelace)} ₳ per grant, can apply from{" "}
-                {formatTime(fees.data.nextApplyMs)}. Until it is applied on chain, the current fee is charged.
+                A fee of {formatBps(fees.data.next.feeBps)} plus {formatAda(fees.data.next.flatFeeLovelace)} ₳ per grant
+                can apply from {formatTime(fees.data.nextApplyMs)}. The current fee applies until the change takes effect on chain.
               </p>
             )}
           </>
         )}
       </div>
-
-      {showErrors && !allValid && (
-        <p className="error" role="alert">
-          Fix the highlighted problems before signing.
-        </p>
-      )}
-      {tx.error && !result && (
-        <p className="error" role="alert">
-          {tx.error}
-        </p>
-      )}
-      <button type="submit" className="btn btn-primary" disabled={tx.busy || !fees.data}>
-        {tx.phase === "signing"
-          ? "Waiting for your wallet…"
-          : tx.phase === "confirming"
-            ? "Waiting for the block…"
-            : `Sign & submit (${rows.length} grant${rows.length > 1 ? "s" : ""}, 1 transaction)`}
-      </button>
-
-      {result && (
-        <div className={`card ${tx.phase === "failed" ? "invalid" : tx.phase === "confirmed" ? "success" : ""}`} role="status" aria-live="polite">
-          <h3>{tx.phase === "confirmed" ? "Grants created" : tx.phase === "failed" ? "Not confirmed yet" : "Submitted: waiting for the block…"}</h3>
-          {tx.phase === "failed" && tx.error && <p className="error">{tx.error}</p>}
-          <p>
-            Transaction <TxLink hash={result.txHash} />. {result.receiptUnits.length} grant{result.receiptUnits.length > 1 ? "s" : ""}, each with its
-            receipt NFT. Protocol fee paid: {formatAda(result.feeLovelace)} ₳.
-          </p>
-        </div>
-      )}
+      {showErrors && !allValid && <p className="error" role="alert">Fix the highlighted problems before previewing.</p>}
+      <p className="muted small">Preview saves grant details in this browser so you can resume with this wallet.</p>
+      <button type="submit" className="btn btn-primary">Preview transactions</button>
     </form>
   );
 }

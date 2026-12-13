@@ -119,7 +119,6 @@ input[type="checkbox"] { width: 20px; height: 20px; }
 .badge-fully-vested { background: var(--ok-soft); color: var(--ok); }
 .badge-recoverable { background: var(--err-soft); color: var(--err); }
 
-
 .badge-mock { background: var(--warn-soft); color: #ffdf9c; }
 .grant-row { margin-top: 26px; }
 .grant-row legend { font-size: 19px; color: var(--mint); }
@@ -146,3 +145,8 @@ input:not([type="checkbox"]) { min-width: 0; }
 @media (prefers-reduced-motion: reduce) {
   button:not(:disabled):active { transform: none; }
 }
+
+.grant-review { overflow-wrap: anywhere; }
+.grant-review summary { cursor: pointer; font-weight: 600; }
+.recipients { padding-left: 1.5rem; }
+.recipients li { margin-bottom: 0.75rem; }
