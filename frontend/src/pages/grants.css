@@ -1,0 +1,113 @@
+.grant-card {
+  container-type: inline-size;
+  overflow-wrap: anywhere;
+}
+
+.grant-heading,
+.grant-title {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+}
+
+.grant-title {
+  flex-wrap: wrap;
+  gap: .4rem .75rem;
+}
+
+.grant-title h3 { margin: 0; }
+.grant-dates { margin: .4rem 0 0; }
+.grant-dates span { display: inline-block; max-width: 100%; }
+
+.grant-ring {
+  flex: none;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  place-items: center;
+  width: 5rem;
+  text-align: center;
+  color: var(--text);
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+  background: radial-gradient(circle, var(--panel) 30%, color-mix(in srgb, var(--cyan) 10%, transparent) 59%, transparent 72%);
+}
+
+.grant-ring svg,
+.grant-ring span { grid-area: 1 / 1; }
+.grant-ring svg { width: 100%; aspect-ratio: 1; }
+.grant-ring small {
+  display: block;
+  color: var(--muted);
+  font-size: .675rem;
+  font-weight: 500;
+}
+
+.grant-amounts {
+  width: 100%;
+  margin: 1rem 0;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+
+.grant-amounts :is(th, td) {
+  padding: .75rem .5rem;
+  text-align: right;
+  border-bottom: 1px solid var(--line);
+}
+
+.grant-amounts th:first-child { text-align: left; padding-left: 0; }
+.grant-amounts :is(th, td):last-child { padding-right: 0; }
+.grant-amounts thead th,
+.grant-amounts td::before {
+  font-size: .8125rem;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.grant-amounts .strong { color: var(--mint); }
+.grant-actions .btn { margin: 0; }
+.grant-actions span:empty { display: none; }
+
+@container (max-width: 38rem) {
+  .grant-heading { gap: .75rem; }
+  .grant-ring { width: 4.5rem; }
+  .grant-title h3 { font-size: 1.125rem; }
+
+  /* Leave column headings available to assistive technology. */
+  .grant-amounts thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .grant-amounts,
+  .grant-amounts tbody { display: block; }
+
+  .grant-amounts tbody tr {
+    display: grid;
+    gap: .45rem;
+    padding: .875rem 0;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .grant-amounts tbody tr:first-child { border-top: 1px solid var(--line); }
+  .grant-amounts tbody :is(th, td) { padding: 0; border: 0; }
+  .grant-amounts td {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: baseline;
+    gap: .75rem;
+  }
+
+  .grant-amounts td::before {
+    content: attr(data-label);
+    content: attr(data-label) / "";
+    text-align: left;
+  }
+
+  .grant-actions .btn { width: 100%; }
+}

@@ -78,6 +78,29 @@ async function renderGrant() {
   return view;
 }
 
+it("tracks each schedule independently and only shows 100% at the end", async () => {
+  const shorter = { ...grant, receiptUnit: "ff".repeat(28) + "12345678", endMs: startMs + 301_000 };
+  api.listGrantsForBeneficiary.mockResolvedValue([first, shorter]);
+  await renderGrant();
+  const progress = () => screen.getAllByRole("progressbar", { name: "Vesting schedule progress" })
+    .map((ring) => ring.getAttribute("aria-valuenow"));
+  expect(progress()).toEqual(["50", "99"]);
+  await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+  expect(progress()).toEqual(["50", "100"]);
+  expect(screen.getByText("100%")).toBeTruthy();
+});
+
+it("keeps the mobile labels aligned with the table headings for each asset", async () => {
+  api.listGrantsForBeneficiary.mockResolvedValue([{ ...first, assets: [
+    ...first.assets, { policyId: "ab".repeat(28), assetName: "544b", total: 100n, locked: 90n },
+  ] }]);
+  await renderGrant();
+  const table = within(screen.getByRole("table", { name: "Amounts per asset" }));
+  const columns = table.getAllByRole("columnheader").slice(1).map((th) => th.textContent);
+  expect(columns).toEqual(["Total", "Vested", "Claimed", "Claimable now"]);
+  expect(table.getAllByRole("cell").map((cell) => cell.dataset.label)).toEqual([...columns, ...columns]);
+});
+
 it("blocks the spent output during reload and indexer lag, then claims only new accrual from the continuation", async () => {
   let confirm!: () => void;
   let finish!: () => void;

@@ -1,7 +1,8 @@
 # Salaria — frontend (preprod)
 
-**Salaria: on-chain payroll for Cardano teams.** This is the web app for its first module, **Grants**: vesting in ADA and tokens. Vite + React + TypeScript. Three screens:
+**Salaria: on-chain payroll for Cardano teams.** This is the web app for its first module, **Grants**: vesting in ADA and tokens. Vite + React + TypeScript. The Órbita interface has four screens.
 
+- **Overview** shows scheduled ADA across grants still held for the beneficiary. The orbit tracks the vested share. Available ADA accounts for the one-minute delay and excludes fees, extra ADA and tokens. Choose **Review claims** to check individual assets before signing. In mock mode, the overview previews the demo wallet and offers illustrative currency conversions using fixed demo rates.
 - **Employer**: connect a CIP-30 wallet, create 1–3 grants (ADA + optional token, start / end / recovery), see the fee breakdown, sign one transaction.
 - **Beneficiary**: see your grants, the vested amount live, and claim (partial claims allowed).
 - **Dashboard**: the current protocol fee, any pending fee change and when it can apply, and the grants you created (receipt-backed only).

@@ -1,11 +1,12 @@
 import { useEffect, useState } from "react";
 import { useApp } from "../AppContext";
 import type { Grant } from "../api/types";
-import { amount, assetLabel, NeedWallet, Progress, TxLink } from "../components/common";
+import { amount, assetLabel, NeedWallet, TxLink } from "../components/common";
 import { useAsync, useNow, useTx } from "../hooks";
 import { GRANT_MIN_LOVELACE } from "../lib/fee";
 import { formatAda, formatTime, shorten } from "../lib/format";
 import { CLAIM_DELAY_MS, claimAmounts, grantStatus, scheduleProgress, STATUS_LABEL, vestedNow } from "../lib/vesting";
+import "./grants.css";
 
 export function BeneficiaryPage() {
   const { wallet } = useApp();
@@ -64,6 +65,23 @@ function outputId(g: Grant) {
   return `${g.utxo.txHash}#${g.utxo.outputIndex}`;
 }
 
+function ScheduleRing({ progress }: { progress: number }) {
+  // Keep the display below 100% until the schedule actually ends.
+  const percent = Math.floor(progress * 100);
+  return (
+    <div className="grant-ring" role="progressbar" aria-label="Vesting schedule progress"
+      aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}>
+      <svg viewBox="-40 -40 80 80" fill="none" aria-hidden="true">
+        <circle r="35" stroke="var(--line)" strokeWidth="4" />
+        <circle r="35" stroke="var(--cyan)" strokeWidth="4" pathLength="100"
+          strokeDasharray={`${progress * 100} 100`} transform="rotate(-90)" />
+        <circle cy="-35" r="4" fill="var(--mint)" transform={`rotate(${progress * 360})`} />
+      </svg>
+      <span>{percent}%<small>Elapsed</small></span>
+    </div>
+  );
+}
+
 function GrantCard({ grant: g, spent, onClaimed }: { grant: Grant; spent: boolean; onClaimed: () => void }) {
   const { api, wallet } = useApp();
   const now = useNow(1000);
@@ -81,15 +99,19 @@ function GrantCard({ grant: g, spent, onClaimed }: { grant: Grant; spent: boolea
   }
 
   return (
-    <article className="card" aria-label={`Grant ${shorten(g.receiptUnit.slice(56), 8, 4)}`}>
-      <header className="row">
-        <h3>Grant {shorten(g.receiptUnit.slice(56), 8, 4)}</h3>
-        <span className={`badge badge-${status}`}>{STATUS_LABEL[status]}</span>
+    <article className="card grant-card" aria-label={`Grant ${shorten(g.receiptUnit.slice(56), 8, 4)}`}>
+      <header className="grant-heading">
+        <ScheduleRing progress={scheduleProgress(g.startMs, g.endMs, now)} />
+        <div>
+          <div className="grant-title">
+            <h3>Grant {shorten(g.receiptUnit.slice(56), 8, 4)}</h3>
+            <span className={`badge badge-${status}`}>{STATUS_LABEL[status]}</span>
+          </div>
+          <p className="grant-dates muted small">
+            <span>{formatTime(g.startMs)}</span> <span>→ {formatTime(g.endMs)}</span>
+          </p>
+        </div>
       </header>
-      <p className="muted small">
-        {formatTime(g.startMs)} → {formatTime(g.endMs)}
-      </p>
-      <Progress value={scheduleProgress(g.startMs, g.endMs, now)} label="Vesting schedule progress" />
       {status === "not-started" && <p className="muted small">Vesting starts {formatTime(g.startMs)}. Scheduled funds become available after vesting starts.</p>}
       {status === "fully-vested" && (
         <p className="notice">
@@ -100,25 +122,25 @@ function GrantCard({ grant: g, spent, onClaimed }: { grant: Grant; spent: boolea
       {status === "recoverable" && (
         <p className="notice">The recovery time has passed: the employer can now take back what is left. Claim it soon.</p>
       )}
-      <table className="table">
+      <table className="grant-amounts" role="table">
         <caption className="sr-only">Amounts per asset</caption>
-        <thead>
-          <tr>
-            <th scope="col">Asset</th>
-            <th scope="col">Total</th>
-            <th scope="col">Vested</th>
-            <th scope="col">Claimed</th>
-            <th scope="col">Claimable now</th>
+        <thead role="rowgroup">
+          <tr role="row">
+            <th scope="col" role="columnheader">Asset</th>
+            <th scope="col" role="columnheader">Total</th>
+            <th scope="col" role="columnheader">Vested</th>
+            <th scope="col" role="columnheader">Claimed</th>
+            <th scope="col" role="columnheader">Claimable now</th>
           </tr>
         </thead>
-        <tbody>
+        <tbody role="rowgroup">
           {rows.filter(({ asset }) => asset.total > 0n).map(({ asset: a, claimed, claimable }) => (
-            <tr key={a.policyId + a.assetName}>
-              <th scope="row">{assetLabel(a)}</th>
-              <td>{amount(a, a.total)}</td>
-              <td>{amount(a, vestedNow(a, g.startMs, g.endMs, now))}</td>
-              <td>{amount(a, claimed)}</td>
-              <td className="strong">{amount(a, claimable)}</td>
+            <tr role="row" key={a.policyId + a.assetName}>
+              <th scope="row" role="rowheader">{assetLabel(a)}</th>
+              <td role="cell" data-label="Total">{amount(a, a.total)}</td>
+              <td role="cell" data-label="Vested">{amount(a, vestedNow(a, g.startMs, g.endMs, now))}</td>
+              <td role="cell" data-label="Claimed">{amount(a, claimed)}</td>
+              <td role="cell" data-label="Claimable now" className="strong">{amount(a, claimable)}</td>
             </tr>
           ))}
         </tbody>
@@ -138,7 +160,7 @@ function GrantCard({ grant: g, spent, onClaimed }: { grant: Grant; spent: boolea
             : "The extra ADA stays in the grant until the final claim."}
         </p>
       )}
-      <div className="row">
+      <div className="row grant-actions">
         <button type="button" className="btn btn-primary" disabled={!canClaim || tx.busy} onClick={claim}>
           {tx.phase === "signing" ? "Waiting for your wallet…" : tx.phase === "confirming" ? "Waiting for the block…" : "Claim vested amount"}
         </button>

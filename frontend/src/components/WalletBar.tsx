@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { Icon } from "./Icon";
 import { useApp } from "../AppContext";
 import { shorten } from "../lib/format";
 import { listWallets, type WalletInfo } from "../wallet/cip30";
@@ -16,9 +17,9 @@ export function WalletBar() {
 
   if (wallet) {
     return (
-      <div className="wallet-bar">
+      <div className="wallet-bar" id="wallet" tabIndex={-1}>
         <span className="wallet-chip" title={wallet.address}>
-          <span className="dot" aria-hidden="true" /> {wallet.name} · <code>{shorten(wallet.address, 14, 6)}</code>
+          <Icon name="wallet" /> {wallet.name} · <code>{shorten(wallet.address, 8, 4)}</code>
         </span>
         <button type="button" className="btn btn-ghost" onClick={disconnect}>
           Disconnect
@@ -28,7 +29,7 @@ export function WalletBar() {
   }
 
   return (
-    <div className="wallet-bar">
+    <div className="wallet-bar" id="wallet" tabIndex={-1}>
       {wallets.length === 0 && api.mode === "live" && (
         <span className="muted">No Cardano wallet found. Install Eternl, Lace or similar, set to preprod.</span>
       )}
@@ -39,10 +40,14 @@ export function WalletBar() {
       ))}
       {api.mode === "mock" && (
         <button type="button" className="btn btn-ghost" disabled={connecting} onClick={() => connect("demo")}>
-          Use demo wallet
+          <Icon name="wallet" /> Use demo wallet
         </button>
       )}
-      {connecting && <span className="muted" role="status">Waiting for the wallet…</span>}
+      {connecting && (
+        <span className="muted" role="status">
+          Waiting for the wallet…
+        </span>
+      )}
       {walletError && (
         <span className="error" role="alert">
           {walletError}
