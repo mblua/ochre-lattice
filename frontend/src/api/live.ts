@@ -4,7 +4,7 @@
  * (ochre-lattice-off-chain, browser-safe root export). The provider
  * (Blockfrost or Koios) reads the chain; the wallet signs.
  */
-import { BlockfrostProvider, KoiosProvider } from "@meshsdk/core";
+import { BlockfrostProvider, KoiosProvider, TxPlanError } from "@meshsdk/core";
 import {
   OchreClient,
   type FeeSettingsView,
@@ -96,11 +96,14 @@ export function fromFeeView(v: Pick<FeeSettingsView, "current" | "next" | "nextA
 
 /** Make wallet errors readable (users decline, wallets throw objects). */
 export function walletError(e: unknown): Error {
+  const declined = "You declined the signature in your wallet.";
+  // Mesh wraps CIP-30 code 2 in a TxPlanError before the adapter sees it.
+  if (TxPlanError.is(e, "SIGN_DECLINED")) return new Error(declined);
   if (e instanceof Error) return e;
   if (e && typeof e === "object") {
     const o = e as { info?: unknown; message?: unknown; code?: unknown };
     if (o.code === 2 || o.code === -3 || /declin|reject|cancel/i.test(String(o.info ?? o.message ?? ""))) {
-      return new Error("You declined the signature in your wallet.");
+      return new Error(declined);
     }
     return new Error(String(o.info ?? o.message ?? JSON.stringify(e)));
   }
