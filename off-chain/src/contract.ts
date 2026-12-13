@@ -16,7 +16,9 @@ import {
   output,
   referenceInput,
   resolveScriptHash,
+  slotAt,
   spend,
+  timeAt,
   toMeshUtxo,
   TxBuilder,
   type TxWallet,
@@ -25,7 +27,9 @@ import {
 } from "@meshsdk/core";
 import {
   applyParts,
+  cancelParts,
   claimParts,
+  closeParts,
   type Credential,
   launchParts,
   proposeParts,
@@ -497,6 +501,44 @@ export class OchreClient {
     );
   }
 
+  /** Cancel the live continuation. The separate payout keeps fees out of the previewed balance. */
+  async recover(wallet: TxWallet, receiptUnit: string): Promise<{
+    tx: BuiltTx;
+    destination: string;
+    assets: GrantAsset[];
+  }> {
+    this.checkOperatorNetwork();
+    const grant = await this.findGrant(receiptUnit);
+    if (!grant) throw new Error("Grant not found");
+    const { datum, utxo } = grant;
+    const { changeAddress: destination } = await this.builder.readPayer(wallet);
+    if (datum.locker.kind !== "key" || keyHashOf(destination) !== datum.locker.hash)
+      throw new Error("Only the designated locker can recover this grant");
+
+    // Cancel requires a strictly later lower bound, even on a slot boundary.
+    const { network } = this.builder;
+    const validFrom = timeAt(network, slotAt(network, datum.recoveryTime) + 1);
+    if (!Number.isSafeInteger(validFrom) || Date.now() < validFrom)
+      throw new Error(`Cannot recover before the first slot after ${datum.recoveryTime} ms (Unix time)`);
+
+    const assets = utxo.output.amount.map(({ unit, quantity }) => ({ unit, quantity: BigInt(quantity) }));
+    const tx = await this.builder.build(
+      [
+        ...cancelParts({ vestingUtxo: utxo, datum, validFrom }),
+        output({ address: destination, value: utxo.output.amount }),
+      ],
+      { payer: wallet },
+    );
+    return { tx, destination, assets };
+  }
+
+  private checkOperatorNetwork(): void {
+    const { network } = this.builder;
+    if (network.networkId !== 0 || this.deployment.networkId !== 0 ||
+        network.name !== this.deployment.network || !["devnet", "preprod"].includes(network.name))
+      throw new Error("Recovery and closure require the matching devnet or preprod deployment");
+  }
+
   // ------------------------------------------------------------ settings admin
 
   /** The Settings script of this deployment (library `settings_typed`). */
@@ -509,6 +551,29 @@ export class OchreClient {
       applyDelay: s.applyDelayMs,
       settingsTokenName: s.tokenName,
     });
+  }
+
+  /** Permanently stop new grants. Require the operator to confirm this specific Settings policy. */
+  async closeSettings(adminWallet: TxWallet, confirmedPolicyId: string): Promise<BuiltTx> {
+    this.checkOperatorNetwork();
+    const { policyId, tokenName, adminKeyHash, address } = this.deployment.settings;
+    if (!confirmedPolicyId || confirmedPolicyId !== policyId)
+      throw new Error("Confirm closure with the exact Settings policy ID");
+    const { changeAddress } = await this.builder.readPayer(adminWallet);
+    if (keyHashOf(changeAddress) !== adminKeyHash)
+      throw new Error("Only the Settings administrator can close Settings");
+
+    const script = this.settingsScript();
+    if (tokenName !== SETTINGS_TOKEN_NAME || resolveScriptHash(script.code, script.version) !== policyId ||
+        settingsScriptAddress(script, this.deployment.networkId) !== address)
+      throw new Error("Settings deployment does not match the burn script");
+    const { utxo } = await this.readFeeSettings();
+    if (utxo.output.address !== address || !utxo.output.amount.some(a => a.unit === policyId + tokenName && a.quantity === "1"))
+      throw new Error("Expected one Settings NFT at the Settings address");
+    return this.builder.build(
+      closeParts({ script, settingsUtxo: utxo, applyAuth: { kind: "key", hash: adminKeyHash } }),
+      { payer: adminWallet },
+    );
   }
 
   /** Propose a new fee config (admin). Applies after `applyDelayMs`. */

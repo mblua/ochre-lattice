@@ -24,7 +24,7 @@ v0.2.0 (preview, **not audited**):
 |---|---|
 | Employer (locker) | Creates grants; may recover what is left after `recovery_time`. |
 | Beneficiary | Claims vested funds (library `Claim`). |
-| Admin | Proposes and applies fee changes (Settings `propose_auth`/`apply_auth`). |
+| Admin | Proposes and applies fee changes. Can close Settings with `apply_auth`. |
 | Treasury | Receives fees. Address is in the fee config. |
 
 ## Assets
@@ -92,10 +92,22 @@ negative.
 | Claim (beneficiary) | grant | – | continuation (same datum, rest + receipt), payout | – |
 | Propose fee (admin) | Settings UTxO | – | Settings UTxO with `next`, `next_apply` | – |
 | Apply fee (admin, after `next_apply`) | Settings UTxO | – | Settings UTxO with `current = next` | – |
-| Recover (employer, after `recovery_time`) | grant | – | anything | – |
+| Recover (locker, strictly after `recovery_time`) | live grant | – | client returns all remaining assets to the locker | – |
+| Close Settings (admin) | Settings UTxO | – | change to admin, no successor | burn 1 Settings NFT |
 
 Claim and recover are the library's `Claim` / `Cancel`; our policy does not
-run there.
+run there. For a key locker, `Cancel` requires the locker's signature and a
+finite lower validity bound strictly greater than `recovery_time`. The client
+starts at the first slot after that instant. The validator lets the locker
+choose the destination. The client pays the full current UTxO (including
+the receipt, any extra lovelace and native tokens) to the locker’s change
+address in a separate output. The wallet funds the network fee.
+
+`Close` consumes the authenticated Settings input with the admin signature
+and `Burn` destroys its unique NFT. The original launch seed is spent, so
+the NFT cannot be reissued. New receipt mints lose their required reference
+input. Existing grants still support both `Claim` and `Cancel` independently
+of Settings.
 
 ## Invariants
 
@@ -122,6 +134,4 @@ run there.
   finished grant again; its funds are claimable at once by the beneficiary.
 - A script beneficiary needs a registered stake credential to claim.
 - Fee changes need an admin `Apply` transaction after `apply_delay`.
-- Closing the Settings (library `Close`) would stop new grants forever;
-  existing grants are unaffected.
 - contracts-library v0.2.0 is a preview and is not audited.
