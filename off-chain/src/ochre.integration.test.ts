@@ -1,13 +1,14 @@
 import { existsSync } from "node:fs";
 
 import { config as loadDotenv } from "dotenv";
-import { MeshWallet, mint, output, referenceInput, spend, validity, YaciProvider } from "@meshsdk/core";
-import { vestingDatumToData, type VestingDatum } from "@contracts-library/meshjs";
+import { guard, MeshWallet, mint, output, referenceInput, spend, validity, YaciProvider } from "@meshsdk/core";
+import { cancelRedeemer, closeParts, vestingScript, vestingDatumToData, type VestingDatum } from "@contracts-library/meshjs";
 import { describe, expect, it } from "vitest";
 
 import {
   computeFee,
   type FeeConfig,
+  type FeeSettingsView,
   grantBundle,
   hasBundledBlueprint,
   keyHashOf,
@@ -119,6 +120,59 @@ const TTL = 60_000; // inside the devnet's short time horizon
 const GAP = 2_592_000_000; // same as preprod (audit condition)
 const CAP = 5_000_000;
 
+type FundedWallet = Awaited<ReturnType<typeof newWallet>>;
+
+// Bypass createGrants to vary one condition at a time in the receipt policy.
+async function buildGrant(
+  client: OchreClient,
+  employer: FundedWallet,
+  beneficiary: FundedWallet,
+  settings: FeeSettingsView,
+  o: { feeDelta?: bigint; recoveryDelta?: number; extraLovelace?: bigint; omitSettings?: boolean },
+) {
+  const payer = await client.builder.readPayer(employer.wallet);
+  const seedUtxo = payer.utxos[0];
+  const seed = { txHash: seedUtxo.txHash, outputIndex: seedUtxo.outputIndex };
+  const t = Date.now();
+  const until = t + TTL;
+  const name = receiptName(seed, 0);
+  const datum: VestingDatum = {
+    beneficiary: { kind: "key", hash: keyHashOf(beneficiary.address) },
+    locker: { kind: "key", hash: keyHashOf(employer.address) },
+    vesting: grantBundle([{ unit: "lovelace", quantity: 10n * ADA }], client.receipt.policyId, name),
+    startTime: t,
+    endTime: t + 60_000,
+    recoveryTime: until + client.deployment.receipt.minRecoveryGapMs + (o.recoveryDelta ?? 0),
+  };
+  const fee = computeFee(settings.current, [10n * ADA]) + (o.feeDelta ?? 0n);
+  return client.builder.build(
+    [
+      spend.pubKey({ utxo: seedUtxo }),
+      !o.omitSettings && referenceInput({ utxo: settings.utxo }),
+      output({
+        address: client.vestingAddress,
+        value: { lovelace: 10n * ADA + (o.extraLovelace ?? 0n), [client.receipt.policyId + name]: 1n },
+        datum: { type: "inline", data: vestingDatumToData(datum) },
+      }),
+      output({ address: settings.current.treasury, value: { lovelace: fee }, datum: { type: "inline", data: outRefToData(seed) } }),
+      mint.plutus({
+        script: { code: client.receipt.code, version: "V3" },
+        redeemer: { data: mintReceiptsRedeemer(seed) },
+        assets: { [name]: 1n },
+      }),
+      validity({ until }),
+    ],
+    { payer: employer.wallet },
+  );
+}
+
+function scriptFailure(tag: "SPEND" | "MINT") {
+  return {
+    code: "EVALUATION_FAILED",
+    details: { failures: expect.arrayContaining([expect.objectContaining({ tag })]) },
+  };
+}
+
 (canRun ? describe : describe.skip)("Salaria on a Yaci devnet", () => {
   it("launch → grants → list → claim → propose/apply fee, and rejects bad txs", async () => {
     const provider = new YaciProvider(indexerUrl, adminUrl);
@@ -185,42 +239,7 @@ const CAP = 5_000_000;
 
     // ---- negative cases: the policy itself must reject (built by hand)
     const settings = await client.readFeeSettings();
-    const badGrant = async (o: { feeDelta?: bigint; recoveryDelta?: number; extraLovelace?: bigint }) => {
-      const payer = await client.builder.readPayer(employer.wallet);
-      const seedUtxo = payer.utxos[0];
-      const seed = { txHash: seedUtxo.txHash, outputIndex: seedUtxo.outputIndex };
-      const t = Date.now();
-      const until = t + TTL;
-      const name = receiptName(seed, 0);
-      const datum: VestingDatum = {
-        beneficiary: { kind: "key", hash: keyHashOf(beneficiary.address) },
-        locker: { kind: "key", hash: keyHashOf(employer.address) },
-        vesting: grantBundle([{ unit: "lovelace", quantity: 10n * ADA }], client.receipt.policyId, name),
-        startTime: t,
-        endTime: t + 60_000,
-        recoveryTime: until + GAP + (o.recoveryDelta ?? 0),
-      };
-      const fee = computeFee(settings.current, [10n * ADA]) + (o.feeDelta ?? 0n);
-      return client.builder.build(
-        [
-          spend.pubKey({ utxo: seedUtxo }),
-          referenceInput({ utxo: settings.utxo }),
-          output({
-            address: client.vestingAddress,
-            value: { lovelace: 10n * ADA + (o.extraLovelace ?? 0n), [client.receipt.policyId + name]: 1n },
-            datum: { type: "inline", data: vestingDatumToData(datum) },
-          }),
-          output({ address: settings.current.treasury, value: { lovelace: fee }, datum: { type: "inline", data: outRefToData(seed) } }),
-          mint.plutus({
-            script: { code: client.receipt.code, version: "V3" },
-            redeemer: { data: mintReceiptsRedeemer(seed) },
-            assets: { [name]: 1n },
-          }),
-          validity({ until }),
-        ],
-        { payer: employer.wallet },
-      );
-    };
+    const badGrant = buildGrant.bind(null, client, employer, beneficiary, settings);
     await expect(badGrant({})).resolves.toBeDefined(); // the hand-built control is valid
     await expect(badGrant({ feeDelta: -1n })).rejects.toThrow();
     await expect(badGrant({ recoveryDelta: -10 * 60_000 })).rejects.toThrow();
@@ -312,4 +331,122 @@ const CAP = 5_000_000;
       expect(units).toContain(created.receiptUnits[1]);
     }
   }, 900_000);
+
+  it("closes disposable Settings, then recovers a partial grant and claims another", async () => {
+    // A separate policy and fresh wallets keep this short gap local to this test.
+    const provider = new YaciProvider(indexerUrl, adminUrl);
+    const network = await resolveNetwork(
+      { network: "preview", networkId: 0, provider: { kind: "yaci", url: indexerUrl, adminUrl }, mnemonic: [] },
+      provider,
+    );
+    const admin = await newWallet(provider, ["10", "200"]);
+    const employer = await newWallet(provider, ["10", "20", "500"]);
+    const beneficiary = await newWallet(provider, ["10", "50"]);
+    const treasury = (await newWallet(provider, [])).address;
+    const launched = await launchOchre({
+      provider,
+      network,
+      networkName: "devnet",
+      networkId: 0,
+      adminWallet: admin.wallet,
+      feeConfig: { feeBps: 20, flatFeeLovelace: 5n * ADA, treasury },
+      applyDelayMs: 20_000,
+      lovelaceCap: CAP,
+      minRecoveryGapMs: 10_000,
+    });
+    await confirmed(provider, await send(launched.tx));
+    const client = new OchreClient({ provider, network, deployment: launched.deployment, txTtlMs: TTL });
+    const { policyId, tokenName, address } = launched.deployment.settings;
+    const settings = await client.readFeeSettings();
+    expect(settings.utxo.output.amount).toContainEqual({ unit: policyId + tokenName, quantity: "1" });
+
+    // Pin the first claim's lower bound to the midpoint, independent of indexing delays.
+    const now = Date.now();
+    const midpoint = now - 5_000;
+    const grants = [
+      {
+        beneficiary: beneficiary.address,
+        assets: [{ unit: "lovelace", quantity: 100n * ADA }],
+        startTime: midpoint - 60_000,
+        endTime: midpoint + 60_000,
+      },
+      {
+        beneficiary: beneficiary.address,
+        assets: [{ unit: "lovelace", quantity: 20n * ADA }],
+        startTime: now - 10_000,
+        endTime: now,
+      },
+    ];
+    const created = await client.createGrants(employer.wallet, grants);
+    await confirmed(provider, await send(created.tx));
+    const [recoverUnit, claimUnit] = created.receiptUnits;
+    const original = (await client.findGrant(recoverUnit))!;
+    await expect(client.recover(employer.wallet, recoverUnit)).rejects.toThrow(/cannot recover before/i);
+    const partial = await client.claim(beneficiary.wallet, original, { nowMs: midpoint + 60_000 });
+    await confirmed(provider, await send(partial));
+    const remaining = (await poll(
+      () => client.findGrant(recoverUnit),
+      (g) => g?.utxo.input.txHash === partial.txHash,
+    ))!;
+    const expected = { lovelace: 50n * ADA, [recoverUnit]: 1n };
+    const amounts = (assets: { unit: string; quantity: string | bigint }[]) =>
+      Object.fromEntries(assets.map(({ unit, quantity }) => [unit, BigInt(quantity)]));
+    expect(amounts(remaining.utxo.output.amount)).toEqual(expected);
+
+    // Bypass both client and cancelParts guards. Only the signer or lower bound varies.
+    const cancel = (signer: FundedWallet, from: number) =>
+      client.builder.build(
+        [
+          spend.plutus({ utxo: remaining.utxo, script: vestingScript(), redeemer: { data: cancelRedeemer() } }),
+          guard.pubKey({ keyHash: keyHashOf(signer.address) }),
+          validity({ from }),
+          output({ address: employer.address, value: remaining.utxo.output.amount }),
+        ],
+        { payer: signer.wallet },
+      );
+    const deadline = remaining.datum.recoveryTime;
+    await expect(cancel(employer, deadline - 5_000)).rejects.toMatchObject(scriptFailure("SPEND"));
+
+    await expect(client.closeSettings(admin.wallet, client.receipt.policyId)).rejects.toThrow(/exact Settings policy ID/i);
+    await expect(client.closeSettings(employer.wallet, policyId)).rejects.toThrow(/Settings administrator/i);
+    const unauthorized = closeParts({
+      script: client.settingsScript(),
+      settingsUtxo: settings.utxo,
+      applyAuth: { kind: "key", hash: keyHashOf(employer.address) },
+    });
+    await expect(client.builder.build(unauthorized, { payer: employer.wallet })).rejects.toMatchObject(scriptFailure("SPEND"));
+
+    // The same hand-built mint works while it can reference the live Settings NFT.
+    await expect(buildGrant(client, employer, beneficiary, settings, {})).resolves.toBeDefined();
+    const close = await client.closeSettings(admin.wallet, policyId);
+    expect(close.prototype.body.mint).toEqual({ [policyId]: { [tokenName]: "-1" } });
+    await confirmed(provider, await send(close));
+    await poll(() => provider.fetchAddressUTxOs(address, policyId + tokenName), (us) => us.length === 0);
+    await expect(client.createGrants(employer.wallet, grants)).rejects.toThrow(/Settings UTxO not found/i);
+    await expect(buildGrant(client, employer, beneficiary, settings, { omitSettings: true }))
+      .rejects.toMatchObject(scriptFailure("MINT"));
+
+    // Wait for the ledger tip as well as the local clock to cross the recovery slot.
+    await poll(() => provider.fetchLatestBlock(), (tip) => tip.time * 1000 > deadline + 2_000 && Date.now() > deadline + 2_000);
+    await expect(client.recover(beneficiary.wallet, recoverUnit)).rejects.toThrow(/designated locker/i);
+    const recovery = await client.recover(employer.wallet, recoverUnit);
+    expect(recovery.tx.validity!.from!).toBeGreaterThan(deadline);
+    await expect(cancel(beneficiary, recovery.tx.validity!.from!)).rejects.toMatchObject(scriptFailure("SPEND"));
+    expect(recovery.destination).toBe(employer.address);
+    expect(amounts(recovery.assets)).toEqual(expected);
+    await confirmed(provider, await send(recovery.tx));
+    const outputs = await provider.fetchUTxOs(recovery.tx.txHash);
+    const payout = outputs.find((u) => u.output.amount.some((a) => a.unit === recoverUnit))!;
+    expect(payout.output.address).toBe(employer.address);
+    expect(amounts(payout.output.amount)).toEqual(expected);
+    expect(await client.findGrant(recoverUnit)).toBeUndefined();
+
+    const other = (await client.findGrant(claimUnit))!;
+    const full = await client.claim(beneficiary.wallet, other);
+    await confirmed(provider, await send(full));
+    const claimed = await provider.fetchUTxOs(full.txHash);
+    expect(claimed.some((u) => u.output.address === beneficiary.address &&
+      u.output.amount.some((a) => a.unit === claimUnit && a.quantity === "1"))).toBe(true);
+    expect(await client.findGrant(claimUnit)).toBeUndefined();
+  }, 300_000);
 });
